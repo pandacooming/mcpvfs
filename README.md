@@ -7,7 +7,27 @@
 
 **Keep raw data & secrets on your machine — never flood cloud LLMs.**
 
-`mcpvfs` mounts any MCP server as a **read-only local filesystem** (macOS driverless NFSv3 + Linux pure-Go FUSE, single zero-CGO binary). Coding agents like **Claude Code, Codex CLI, and Cursor** discover tools lazily, process raw data locally with `jq`/`python3`, and stay strictly behind a **4-layer local privacy shield**.
+[![Bitwarden](https://img.shields.io/badge/Bitwarden%20%2F%20Vaultwarden-175DDC?style=for-the-badge&logo=bitwarden&logoColor=white)](examples/bitwarden-vaultwarden/README.md)
+[![Stripe](https://img.shields.io/badge/Stripe-635BFF?style=for-the-badge&logo=stripe&logoColor=white)](examples/stripe/README.md)
+[![Gmail](https://img.shields.io/badge/Gmail-EA4335?style=for-the-badge&logo=gmail&logoColor=white)](examples/gmail/README.md)
+![Claude Code](https://img.shields.io/badge/Claude_Code-D97757?style=for-the-badge&logo=anthropic&logoColor=white)
+![Codex CLI](https://img.shields.io/badge/Codex_CLI-10A37F?style=for-the-badge&logo=openai&logoColor=white)
+![macOS](https://img.shields.io/badge/macOS_Driverless_NFSv3-000000?style=for-the-badge&logo=apple&logoColor=white)
+![Linux](https://img.shields.io/badge/Linux_Pure--Go_FUSE-FCC624?style=for-the-badge&logo=linux&logoColor=black)
+
+`mcpvfs` mounts any MCP server as a **read-only local filesystem** (macOS driverless NFSv3 + Linux pure-Go FUSE, single 3 MB zero-CGO binary). Coding agents like **Claude Code, Codex CLI, and Cursor** discover tools lazily, process raw data locally with `jq`/`python3`, and stay strictly behind a **4-layer local privacy shield**.
+
+![mcpvfs Local Privacy Shield Showcase](docs/showcase.svg)
+
+---
+
+## Real-World Recipes (Connect High-Stakes Tools Safely)
+
+| Integration | What You Can Safely Ask Your Agent | How `mcpvfs --private` Protects You | Recipe |
+| :--- | :--- | :--- | :--- |
+| **Bitwarden / Vaultwarden** | *"Audit my vault for unorganized folders, duplicate domains, or missing notes."* | Redacts `password`, `totp`, `api_key`, and DB URLs in valid JSON; keeps `BW_*` secrets out of agent shells via `--env-from`; gates `delete_*`/`update_*` behind human approval. | [examples/bitwarden-vaultwarden](examples/bitwarden-vaultwarden/README.md) |
+| **Stripe** | *"Summarize MRR by tier and list top reasons for failed invoices across 500 customers."* | Keeps `STRIPE_API_KEY` inside host daemon; spills `list_*` customer dumps to `0600` local disk for `jq` aggregation (auto-wiped on exit); prompts before `create_refund` / `cancel_subscription`. | [examples/stripe](examples/stripe/README.md) |
+| **Gmail** | *"Triage unread emails from the past 7 days and summarize action items."* | Redacts phone numbers, cards, SSNs, tokens, and keys inside email bodies; spills bulk inbox searches locally; blocks `*delete*` and requires confirmation for `send_email`. | [examples/gmail](examples/gmail/README.md) |
 
 ---
 
