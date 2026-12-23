@@ -1,23 +1,25 @@
+<div align="center">
+
 # mcpvfs
 
-[![CI](https://github.com/pandacooming/mcpvfs/actions/workflows/ci.yml/badge.svg)](https://github.com/pandacooming/mcpvfs/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/pandacooming/mcpvfs)](https://github.com/pandacooming/mcpvfs/releases/latest)
-[![Go Version](https://img.shields.io/github/go-mod/go-version/pandacooming/mcpvfs)](go.mod)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+### Keep raw data & secrets on your machine — never flood cloud LLMs.
 
-**Keep raw data & secrets on your machine — never flood cloud LLMs.**
+Mount any MCP server as a **read-only local filesystem** (macOS driverless NFSv3 + Linux pure-Go FUSE, single 3 MB zero-CGO binary) behind a **4-layer local privacy shield** for **Claude Code, Codex CLI, and Cursor**.
 
-[![Bitwarden](https://img.shields.io/badge/Bitwarden%20%2F%20Vaultwarden-175DDC?style=for-the-badge&logo=bitwarden&logoColor=white)](examples/bitwarden-vaultwarden/README.md)
-[![Stripe](https://img.shields.io/badge/Stripe-635BFF?style=for-the-badge&logo=stripe&logoColor=white)](examples/stripe/README.md)
-[![Gmail](https://img.shields.io/badge/Gmail-EA4335?style=for-the-badge&logo=gmail&logoColor=white)](examples/gmail/README.md)
-![Claude Code](https://img.shields.io/badge/Claude_Code-D97757?style=for-the-badge&logo=anthropic&logoColor=white)
-![Codex CLI](https://img.shields.io/badge/Codex_CLI-10A37F?style=for-the-badge&logo=openai&logoColor=white)
-![macOS](https://img.shields.io/badge/macOS_Driverless_NFSv3-000000?style=for-the-badge&logo=apple&logoColor=white)
-![Linux](https://img.shields.io/badge/Linux_Pure--Go_FUSE-FCC624?style=for-the-badge&logo=linux&logoColor=black)
+[![CI](https://img.shields.io/github/actions/workflow/status/pandacooming/mcpvfs/ci.yml?branch=main&style=flat-square&color=10B981&labelColor=111827)](https://github.com/pandacooming/mcpvfs/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pandacooming/mcpvfs?style=flat-square&color=3B82F6&labelColor=111827)](https://github.com/pandacooming/mcpvfs/releases/latest)
+[![Go](https://img.shields.io/github/go-mod/go-version/pandacooming/mcpvfs?style=flat-square&color=6366F1&labelColor=111827)](go.mod)
+[![License](https://img.shields.io/badge/license-Apache_2.0-6B7280?style=flat-square&labelColor=111827)](LICENSE)
 
-`mcpvfs` mounts any MCP server as a **read-only local filesystem** (macOS driverless NFSv3 + Linux pure-Go FUSE, single 3 MB zero-CGO binary). Coding agents like **Claude Code, Codex CLI, and Cursor** discover tools lazily, process raw data locally with `jq`/`python3`, and stay strictly behind a **4-layer local privacy shield**.
+<br />
 
-![mcpvfs Local Privacy Shield Showcase](docs/showcase.svg)
+<img src="docs/hero.png" alt="mcpvfs Local Privacy Shield — Bitwarden, Stripe, Gmail with Claude Code, Codex, and Cursor" width="100%" />
+
+<br />
+
+**[Quickstart](#quickstart)** · **[Bitwarden / Vaultwarden Recipe](examples/bitwarden-vaultwarden/README.md)** · **[Stripe Recipe](examples/stripe/README.md)** · **[Gmail Recipe](examples/gmail/README.md)** · **[Threat Model](#security--threat-model)**
+
+</div>
 
 ---
 
