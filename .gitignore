@@ -1,0 +1,11 @@
+# Compiled binaries & build artifacts
+/mcpvfs
+/mcpvfs.exe
+/dist/
+*.test
+*.out
+
+# Local scratch / audit logs
+*.jsonl
+*.sock
+.DS_Store

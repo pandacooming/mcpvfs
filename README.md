@@ -1,0 +1,167 @@
+# mcpvfs
+
+**Keep raw data & secrets on your machine — never flood cloud LLMs.**
+
+`mcpvfs` mounts any MCP server as a **read-only local filesystem** (macOS driverless NFSv3 + Linux pure-Go FUSE, single zero-CGO binary). Coding agents like **Claude Code, Codex CLI, and Cursor** discover tools lazily, process raw data locally with `jq`/`python3`, and stay strictly behind a **4-layer local privacy shield**.
+
+---
+
+## Why `mcpvfs`? (Keep Raw Data Out of the LLM)
+
+Traditional MCP clients dump hundreds of tool schemas and entire megabytes of raw customer records, logs, or tokens straight into cloud LLM context windows.
+
+`mcpvfs --private` flips the data plane to **local-first**:
+
+1. **Raw data stays on local disk (`--max-inline-bytes` / `--spill-dir` / `--spill-always`)**
+   Large or sensitive tool responses (including `isError` responses) are automatically spilled to a private `0700/0600` local file (auto-wiped on `Ctrl+C` or `mcpvfs unmount`). Under `--private`, **spilled files are also redacted by default** (pass `--raw-spill` if you explicitly want unredacted local data for exact computation). The LLM only receives a tiny receipt (`file`, `bytes`, `records`, redacted `keys`).
+2. **Structured JSON-safe PII & secret redaction (`--redact` / `--redact-pattern`)**
+   Recursively redacts JSON strings, sensitive object keys (`password`, `secret`, `api_key`, `access_token`, etc.), and IIN+Luhn-checked card numbers & phone numbers without ever breaking JSON syntax. Covers emails, phones, SSNs, cards, API keys (`sk-`, `rk_`, `whsec_`, `ghp_`, `glpat-`, `hf_`, `AIza`, `ya29.`, `AKIA`/`ASIA`, `xox*`, Slack webhooks), DB/token URLs with credentials, JWTs, Bearer/Basic/Cookie/Authorization headers, and full or truncated private keys — across inline outputs, error messages, and mounted `resources/`.
+3. **Zero credentials in agent shells & minimal subprocess env**
+   100% local single binary (no cloud login, no SaaS proxy). All MCP Bearer tokens stay inside the host daemon; `stdio` MCP subprocesses and `--policy-cmd` hooks inherit only a minimal safe env allowlist (never host secrets or `MCPVFS_BEARER_TOKEN`); tool invocations run over a `0600` Unix Domain Socket inside a `0700` directory.
+4. **Human-in-the-loop approval & audit (`--policy` / `--allow` / `--deny` / `--audit-log`)**
+   Native macOS confirmation dialog (or serialized, cancellable `/dev/tty` fallback) before destructive calls, plus JSONL audit logs tracking every decision, spill, and redaction count.
+
+```text
+  Cloud LLM (Control Plane ONLY: schemas, receipts, tiny summaries)
+           ▲
+           │ only aggregated output & redacted text
+  Agent / Shell (Local)               mcpvfs daemon (Host, holds all secrets)
+┌───────────────────────────┐       ┌────────────────────────────────────────────┐
+│ /tmp/mcp/tools/list_cust  │       │  VFS (read-only, live list_changed reload) │
+│   ─► spills raw JSON to   │◄─NFS─►│    ├─ macOS: built-in NFSv3 (no macFUSE!)  │
+│      0600 local file      │  FUSE │    ├─ Linux: pure-Go /dev/fuse (CGO=0)     │
+│                           │       │    └─ Fallback: --backend dir              │
+│ jq 'group_by(.tier)...'   │       │                                            │
+│   /tmp/mcpvfs-data/x.json │──UDS─►│  Local Privacy Shield + Policy Engine      │
+│   ─► prints 3-line summary│       │    ├─ Spill > N bytes + auto-wipe on exit  │
+└───────────────────────────┘       │    ├─ PII/Secret Redactor + JSONL Audit    │
+                                    │    └─ Allow/Deny + macOS Approval Dialog   │
+                                    └────────────────────────────────────────────┘
+```
+
+---
+
+## Comparison with `openai/mcpfs`
+
+| Capability | `openai/mcpfs` | `mcpvfs` |
+| --- | --- | --- |
+| **Local Privacy Shield (`--private`)** | None | Auto-spill raw data locally + PII/secret redaction + exit wipe |
+| **macOS without macFUSE / SIP / sudo** | Linux only | Built-in loopback NFSv3 (`mount_nfs`) |
+| **Linux native FUSE** | Rust FUSE 3 (needs `libfuse`/C) | Pure Go `go-fuse/v2` (`CGO_ENABLED=0`) |
+| **Single binary & cross-platform fallback** | 3 Rust binaries | 1 Go binary + `--backend dir` |
+| **Tool allow/deny globs & approval prompts** | None | `--allow`, `--deny`, `--policy`, `--policy-cmd` |
+| **Structured audit logging** | None | `--audit-log audit.jsonl` (with `spilled` & `redacted` counts) |
+| **Live `list_changed` hot-reload** | Remount required | Automatic live tree + `/search` refresh (NFS & FUSE; `--backend dir` is static) |
+| **Import Claude / Cursor `mcp.json`** | Manual flags | `--from auto\|claude\|cursor\|path` |
+| **One-command Agent `SKILL.md` install** | Manual | `mcpvfs skill install --target claude\|codex\|cursor` |
+| **Local-first (zero cloud login)** | Yes | Yes |
+
+---
+
+## Quickstart
+
+### Install or build from source (Go 1.25+, zero CGO)
+
+```bash
+go install github.com/pandacooming/mcpvfs/cmd/mcpvfs@latest
+# or from a local checkout:
+make build
+```
+
+### 1. Run with `--private` (Local Privacy Shield)
+
+```bash
+./mcpvfs mount --private --audit-log /tmp/mcp-audit.jsonl \
+  stdio:// /tmp/mcp-demo -- python3 testdata/mock_mcp.py
+```
+
+In a second terminal:
+
+```bash
+# Small inline output with PII -> emails, phones, and API keys are automatically redacted
+/tmp/mcp-demo/tools/list_customers --count 1
+# => [{"api_key":"[REDACTED:SECRET]","customer_id":"cust-0001","email":"[REDACTED:EMAIL]","phone":"[REDACTED:PHONE]","spend":100,"tier":"pro"}]
+
+# Large output (> 2048 bytes) -> automatically spilled to a private 0600 local file!
+# The LLM only sees the receipt + field keys, never the raw rows:
+/tmp/mcp-demo/tools/list_customers --count 50
+# => {"mcpvfs_spilled":true,"file":"/tmp/mcpvfs-data-.../list_customers-a1b2.json","bytes":9100,"records":50,"keys":["api_key","customer_id","email","phone","spend","tier"],"hint":"..."}
+
+# Aggregate locally with jq so only a 2-line summary ever reaches the LLM:
+jq 'group_by(.tier) | map({tier: .[0].tier, count: length, total_spend: (map(.spend)|add)})' /tmp/mcpvfs-data-.../list_customers-a1b2.json
+
+# Destructive tool -> triggers native macOS approval dialog (or /dev/tty prompt):
+/tmp/mcp-demo/tools/delete_order --id ord-102
+
+# Mounted resources are redacted too:
+cat /tmp/mcp-demo/resources/docs/notes/contact.txt
+# => Oncall: [REDACTED:EMAIL], mobile [REDACTED:PHONE], key [REDACTED:SECRET]
+```
+
+When you press `Ctrl+C` to unmount, all temporary spilled files are automatically wiped from disk.
+
+### 2. Mount a remote Streamable HTTP MCP server
+
+```bash
+./mcpvfs mount https://developers.openai.com/mcp /tmp/openai-docs
+/tmp/openai-docs/tools/search_openai_docs --query 'Responses API streaming' --limit=1
+```
+
+### 3. Auto-import Claude / Cursor configs & install companion `SKILL.md`
+
+```bash
+./mcpvfs mount --private --from auto --partial /tmp/my-mcp
+
+./mcpvfs skill install --mount /tmp/my-mcp --target claude
+./mcpvfs skill install --mount /tmp/my-mcp --target codex
+./mcpvfs skill install --mount /tmp/my-mcp --target cursor
+```
+
+---
+
+## Local Privacy Shield Flags
+
+| Flag | Description |
+| --- | --- |
+| `--private` | One-flag preset: enables `--redact`, `--redact-spilled`, `--max-inline-bytes 2048` (with auto-wiped temp spill dir), `--max-resource-bytes 262144` (256 KiB per mounted resource), and `--policy prompt-destructive`. |
+| `--redact` | Structurally redacts PII, secrets, DB URLs, and sensitive JSON keys across inline outputs, error paths, and mounted `resources/`. |
+| `--redact-spilled` | Also redact data written into local spill files (enabled by default under `--private`). |
+| `--raw-spill` | Opt out of redacting local spill files under `--private` when you need raw local values for `jq`/`python3`. |
+| `--redact-pattern NAME=REGEX` | Add custom redaction regex rules (repeatable). |
+| `--max-inline-bytes N` | Spill tool outputs larger than `N` bytes to local `0600` files and return only a compact JSON receipt. |
+| `--spill-always GLOB` | Always spill matching tools to local disk regardless of payload size (e.g. `--spill-always 'list_*'`). |
+| `--spill-dir DIR` | Custom directory for spilled files (`0700`; auto-wiped on `Ctrl+C` or `mcpvfs unmount` unless `--keep-spill`). |
+
+## Security & Threat Model
+
+- **What `mcpvfs` enforces:** Keeps MCP credentials out of agent shells/environments (use `--env-from VAR` to forward existing host secrets by name only to a specific `stdio` server without exposing them in `ps` or shell history), prevents accidental context flooding with large raw payloads, structurally redacts PII/secrets across tool outputs (including nested JSON, prefixed HTTP/RPC errors, NDJSON & `isError` responses), `/search` metadata, and mounted `resources/` (with `--deny-resources` and `--max-resource-bytes` limits), records both tool calls and resource reads in `--audit-log`, and gates risky/destructive calls behind allow/deny lists or interactive confirmation.
+- **What still requires OS-level sandboxing:** If you enable `--raw-spill` and run an untrusted agent under the same OS user, a prompt-injected agent with shell access can still `cat` local files readable by that UID. Likewise, mounted `resources/` are redacted under `--redact` and audited, but are read as files rather than spilled; a same-UID process can also send `POST /shutdown` to the local UDS (local DoS only, no data disclosure); and hard `SIGKILL` / sudden crashes cannot run exit spill-wipe handlers. Keep default `--private` (which redacts spilled files too) and combine with an OS container/VM sandbox when defending against active prompt injection.
+- **Single-user workstation assumption on macOS NFSv3:** The macOS loopback NFSv3 backend listens on `127.0.0.1` using null RPC auth; any local process able to connect to loopback TCP could query the VFS even if blocked from the `0700` mountpoint directory. It is designed for single-user developer workstations rather than untrusted multi-user hosts.
+- **Only mount MCP servers you trust.** MCP tool annotations (`readOnlyHint`, `destructiveHint`) are self-reported by servers, and `--private` defaults to `prompt-destructive` (which allows tools explicitly annotated `destructiveHint: false`, including non-destructive write/send tools). Use `--allow` / `--deny`, `--policy read-only`, or `--policy prompt-all` for untrusted servers or stricter write gating.
+
+## Built-in Safety Policies (`--policy`)
+
+| Preset | Behavior |
+| --- | --- |
+| `read-only` | Only allows tools annotated `readOnlyHint: true` (and not `destructiveHint: true`). |
+| `deny-destructive` | Blocks tools annotated `destructiveHint: true` (or matching destructive prefixes like `delete_*`, `drop_*`, `rm_*`). |
+| `prompt-destructive` | Auto-allows safe tools; prompts via native macOS confirmation dialog (falling back to `/dev/tty`) for destructive tools. |
+| `prompt-all` | Prompts for human approval on every tool invocation. |
+
+## Mount Backends (`--backend`)
+
+- `auto` (default): `nfs` on macOS, `fuse` on Linux, `dir` on other Unix systems.
+- `nfs`: Local `127.0.0.1` loopback NFSv3 (`actimeo=0`, read-only) — zero kernel drivers on macOS.
+- `fuse`: Pure-Go Linux `/dev/fuse` (`FOPEN_DIRECT_IO`, zero attribute/entry timeout for instant hot-reload).
+- `dir` (`--dir-mode`): Materializes executable scripts and files into a plain directory without OS mount syscalls (locked to `0500` dirs / `0400`–`0500` files and protected by a `.mcpvfs-dir-mode` marker so existing non-empty directories are never overwritten; note that OS permissions alone cannot stop a same-UID process from running `chmod`).
+
+## Development & Tests
+
+```bash
+make test         # go vet + full unit, privacy guard, HTTP/SSE, hot-reload, and live macOS NFSv3 E2E tests (-race)
+make cross-build  # zero-CGO builds for darwin/linux (amd64 + arm64)
+```
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).

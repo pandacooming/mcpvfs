@@ -1,0 +1,54 @@
+version: 2
+
+project_name: mcpvfs
+
+before:
+  hooks:
+    - go mod tidy
+    - go vet ./...
+
+builds:
+  - id: mcpvfs
+    main: ./cmd/mcpvfs
+    binary: mcpvfs
+    env:
+      - CGO_ENABLED=0
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+
+# Uncomment after creating a GitHub repo `pandacooming/homebrew-tap` and setting HOMEBREW_TAP_TOKEN:
+# brews:
+#   - name: mcpvfs
+#     repository:
+#       owner: pandacooming
+#       name: homebrew-tap
+#       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+#     homepage: "https://github.com/pandacooming/mcpvfs"
+#     description: "Mount MCP servers as a read-only local filesystem (macOS driverless NFSv3 & Linux FUSE)"
+#     license: "Apache-2.0"
+#     test: |
+#       system "#{bin}/mcpvfs", "version"
