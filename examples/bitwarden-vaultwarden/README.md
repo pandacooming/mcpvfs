@@ -1,67 +1,86 @@
 # Bitwarden / Vaultwarden + `mcpvfs --private`
 
-Audit, search, and organize your Bitwarden or self-hosted Vaultwarden vault with **Claude Code / Codex / Cursor** — while keeping every plaintext password, TOTP secret, and master credential **off the cloud LLM**.
+Audit, search, and organize your Bitwarden or self-hosted Vaultwarden vault with **Claude Code / Codex / Cursor** — while keeping every plaintext password, SSH private key, and master credential **off the cloud LLM**.
+
+> **Live-tested** with official `@bitwarden/mcp-server` (`2026.7.0`, **59 tools**) against self-hosted Vaultwarden on macOS NFSv3: **50 vault items (15 logins + 32 notes + 3 SSH keys) → 83 real secrets/PII redacted, 0 passwords leaked, 0 SSH private keys leaked, `0600` local spill auto-wiped on unmount.**
 
 ## Why `mcpvfs --private`?
 
-Without `mcpvfs`, connecting a Bitwarden/Vaultwarden MCP server directly to a cloud LLM dumps plaintext `password`, `totp`, `api_key`, and secure note secrets straight into cloud context windows, and puts your master password / API secret in the client config environment.
+Without `mcpvfs`, connecting `@bitwarden/mcp-server` directly to a cloud LLM dumps 59 tool schemas plus plaintext `password`, `sshKey.privateKey`, `passwordHistory`, and secure note secrets straight into cloud context windows.
 
 With `mcpvfs --private`:
-1. **Zero credentials in the agent shell**: `BW_CLIENTID`, `BW_CLIENTSECRET`, and `BW_PASSWORD` are forwarded by name only (`--env-from`) into the host daemon subprocess — never visible to the agent shell or `ps`.
-2. **Automatic secret & PII redaction**: JSON fields like `password`, `totp`, `api_key`, `secret`, `token`, DB URLs, and emails are structurally redacted to `[REDACTED:SECRET]` / `[REDACTED:EMAIL]` while keeping 100% valid JSON.
-3. **Local spilling for full-vault scans**: Large item lists spill to a `0600` local file (auto-wiped on unmount), so the agent uses `jq` locally to count untagged items, duplicate domains, or stale entries.
-4. **Human approval gate**: Any destructive call (`delete_*`, `update_*`, `create_*`) triggers a native macOS dialog (or `/dev/tty` prompt) before executing.
+1. **Zero credentials in the agent shell**: Unlock via Bitwarden's native OS password dialog (`/tmp/vault/tools/unlock`) or forward `BW_SESSION` via `--env-from BW_SESSION` — never visible to the agent shell or `ps`.
+2. **Automatic secret & PII redaction**: JSON fields like `password`, `privateKey`, `api_key`, `secret`, `token`, DB URLs, phones, and emails are structurally redacted to `[REDACTED:SECRET]` / `[REDACTED:EMAIL]` / `[REDACTED:PHONE]` while keeping 100% valid JSON.
+3. **Local spilling for full-vault scans**: `--spill-always 'list*'` writes vault dumps to a `0600` local file (auto-wiped on unmount), so the agent uses `jq` locally to audit unorganized items or duplicate domains.
+4. **Human approval gate**: Destructive calls (`delete`, `edit_item`, `create_item`, `unlock`) trigger a native macOS dialog (or `/dev/tty` prompt) before executing.
 
-## Option A: Official Bitwarden MCP Server (`@bitwarden/mcp-server`)
+## Setup (Official `@bitwarden/mcp-server`)
 
-Prerequisites: Node.js 22+ and [Bitwarden CLI (`bw`)](https://bitwarden.com/help/cli/).
+Prerequisites: Node.js 22+.
 
 ```bash
-export BW_SESSION="$(bw unlock --raw)"
+# Install Bitwarden CLI and official Bitwarden MCP server
+# Note: for older self-hosted Vaultwarden instances that return 404 on key_id_backfill,
+# pin @bitwarden/cli@2026.8.0 (or upgrade Vaultwarden to latest).
+npm install -g @bitwarden/cli@2026.8.0 @bitwarden/mcp-server
 
+# Point CLI to your self-hosted Vaultwarden (skip for Bitwarden Cloud) and log in locally:
+bw config server https://vault.example.com
+bw login
+```
+
+## Mount with `mcpvfs --private`
+
+```bash
+# Option 1: Mount and unlock via native OS password dialog (no BW_SESSION env needed!)
+mcpvfs mount --private \
+  --spill-always 'list*' \
+  --audit-log /tmp/vault-audit.jsonl \
+  stdio:// /tmp/vault -- mcp-server-bitwarden
+
+# Option 2: Or pass BW_SESSION explicitly into the host daemon only
+export BW_SESSION="$(bw unlock --raw)"
 mcpvfs mount --private \
   --env-from BW_SESSION \
-  --spill-always 'list_*' \
+  --spill-always 'list*' \
   --audit-log /tmp/vault-audit.jsonl \
-  stdio:// /tmp/vault -- npx -y @bitwarden/mcp-server
+  stdio:// /tmp/vault -- mcp-server-bitwarden
 ```
 
-## Option B: Self-Hosted Vaultwarden (`@icoretech/warden-mcp`)
+## Verified Live Workflow
 
 ```bash
-export BW_HOST="https://vault.example.com"
-export BW_CLIENTID="user.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-export BW_CLIENTSECRET="your-api-client-secret"
-export BW_PASSWORD="your-master-password"
-
-mcpvfs mount --private \
-  --env-from BW_HOST \
-  --env-from BW_CLIENTID \
-  --env-from BW_CLIENTSECRET \
-  --env-from BW_PASSWORD \
-  --spill-always '*list*' \
-  --audit-log /tmp/vault-audit.jsonl \
-  stdio:// /tmp/vault -- npx -y @icoretech/warden-mcp@latest --stdio
-```
-
-## Safe Workflows to Try with Your Coding Agent
-
-```bash
-# 1. Install the companion SKILL.md so Claude Code / Codex / Cursor knows how to use /tmp/vault
+# 1. Install companion SKILL.md for Claude Code / Codex / Cursor
 mcpvfs skill install --mount /tmp/vault --target claude
 
-# 2. Discover tools lazily (zero network calls)
+# 2. Unlock vault via native OS password dialog (if using Option 1)
+/tmp/vault/tools/unlock
+
+# 3. Discover any of the 59 Bitwarden tools locally (0 LLM tokens upfront)
 /tmp/vault/search --tools 'item'
 
-# 3. Inspect a single entry -> passwords, API keys, and emails are automatically redacted:
-/tmp/vault/tools/get_item --id <item-id>
-# => {"name":"Prod AWS Root","username":"[REDACTED:EMAIL]","password":"[REDACTED:SECRET]","folder":null}
+# 4. List all vault items -> spills locally to 0600 disk, 100% redacted by default:
+RECEIPT=$(/tmp/vault/tools/list --type items)
+echo "$RECEIPT" | jq '{mcpvfs_spilled, bytes, records, redacted}'
+# => {"mcpvfs_spilled": true, "bytes": 28425, "records": 50, "redacted": 83}
 
-# 4. Ask Claude Code:
-#    "Use /tmp/vault to find all login items missing a folder or sharing duplicate domains,
-#     and print a summary table grouped by domain."
-#    -> Large vault dumps spill locally to 0600 disk, jq aggregates locally, and zero plaintext passwords reach the LLM!
+# 5. Aggregate locally with jq (only summary counts ever reach the cloud LLM):
+FILE=$(echo "$RECEIPT" | jq -r '.file')
+jq '{
+  total: length,
+  logins: ([.[] | select(.type == 1)] | length),
+  ssh_keys: ([.[] | select(.type == 5)] | length),
+  unorganized: ([.[] | select(.folderId == null)] | length),
+  passwords_leaked: ([.[] | select((.login.password // "") != "" and .login.password != "[REDACTED:SECRET]")] | length),
+  ssh_keys_leaked: ([.[] | select((.sshKey.privateKey // "") != "" and .sshKey.privateKey != "[REDACTED:SECRET]")] | length)
+}' "$FILE"
+# => {"total": 50, "logins": 15, "ssh_keys": 3, "unorganized": 50, "passwords_leaked": 0, "ssh_keys_leaked": 0}
 
-# 5. Unmount cleanly (automatically wipes all local spill files)
+# 6. Destructive calls trigger native macOS approval dialog (default button: Deny):
+/tmp/vault/tools/delete --object item --id 00000000-demo-item
+# => mcpvfs: operator denied default:delete
+
+# 7. Unmount (auto-wipes local 0600 spill file) and lock Bitwarden CLI
 mcpvfs unmount /tmp/vault
+bw lock
 ```

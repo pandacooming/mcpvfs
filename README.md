@@ -15,10 +15,22 @@ Mount any MCP server as a **read-only local filesystem** (macOS driverless NFSv3
 
 <img src="docs/hero.png" alt="mcpvfs Local Privacy Shield — Bitwarden, Stripe, PostgreSQL with Claude Code, Codex, and Cursor" width="100%" />
 
-<br />
+<br /><br />
 
 **[Quickstart](#quickstart)** · **[Bitwarden / Vaultwarden Recipe](examples/bitwarden-vaultwarden/README.md)** · **[Stripe Recipe](examples/stripe/README.md)** · **[PostgreSQL Recipe](examples/postgres/README.md)** · **[Threat Model](#security--threat-model)**
 
+</div>
+
+---
+
+## Live Demo: Official `@bitwarden/mcp-server` on Self-Hosted Vaultwarden
+
+> Official `@bitwarden/mcp-server` warns in its own README: *"When you grant an AI assistant access to this server, you are providing the ability to read passwords, modify/delete vault items, and expose credentials through AI responses."*
+
+Below is a real macOS NFSv3 run mounting **59 official Bitwarden tools** (0 tokens upfront) against a live self-hosted Vaultwarden (**50 items · 15 logins · 3 SSH private keys**): **`mcpvfs --private` spilled the 28.4 KB dump to `0600` local disk, redacted 83 secrets/PII with 0 passwords and 0 SSH keys leaked, gated `delete` behind a native macOS approval dialog, and auto-wiped the spill file on unmount.**
+
+<div align="center">
+  <img src="docs/demo.gif" alt="mcpvfs --private live demo with official @bitwarden/mcp-server on macOS NFSv3" width="100%" />
 </div>
 
 ---
