@@ -101,6 +101,12 @@ Traditional MCP clients dump hundreds of tool schemas and entire megabytes of ra
 
 ### Install
 
+**Homebrew (macOS & Linux)**:
+
+```bash
+brew install pandacooming/tap/mcpvfs
+```
+
 **Prebuilt binaries (zero CGO, macOS & Linux `amd64`/`arm64`)**: download from [GitHub Releases](https://github.com/pandacooming/mcpvfs/releases/latest):
 
 ```bash
