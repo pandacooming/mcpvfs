@@ -13,11 +13,11 @@ Mount any MCP server as a **read-only local filesystem** (macOS driverless NFSv3
 
 <br />
 
-<img src="docs/hero.png" alt="mcpvfs Local Privacy Shield — Bitwarden, Stripe, Gmail with Claude Code, Codex, and Cursor" width="100%" />
+<img src="docs/hero.png" alt="mcpvfs Local Privacy Shield — Bitwarden, Stripe, PostgreSQL with Claude Code, Codex, and Cursor" width="100%" />
 
 <br />
 
-**[Quickstart](#quickstart)** · **[Bitwarden / Vaultwarden Recipe](examples/bitwarden-vaultwarden/README.md)** · **[Stripe Recipe](examples/stripe/README.md)** · **[Gmail Recipe](examples/gmail/README.md)** · **[Threat Model](#security--threat-model)**
+**[Quickstart](#quickstart)** · **[Bitwarden / Vaultwarden Recipe](examples/bitwarden-vaultwarden/README.md)** · **[Stripe Recipe](examples/stripe/README.md)** · **[PostgreSQL Recipe](examples/postgres/README.md)** · **[Threat Model](#security--threat-model)**
 
 </div>
 
@@ -29,7 +29,7 @@ Mount any MCP server as a **read-only local filesystem** (macOS driverless NFSv3
 | :--- | :--- | :--- | :--- |
 | **Bitwarden / Vaultwarden** | *"Audit my vault for unorganized folders, duplicate domains, or missing notes."* | Redacts `password`, `totp`, `api_key`, and DB URLs in valid JSON; keeps `BW_*` secrets out of agent shells via `--env-from`; gates `delete_*`/`update_*` behind human approval. | [examples/bitwarden-vaultwarden](examples/bitwarden-vaultwarden/README.md) |
 | **Stripe** | *"Summarize MRR by tier and list top reasons for failed invoices across 500 customers."* | Keeps `STRIPE_API_KEY` inside host daemon; spills `list_*` customer dumps to `0600` local disk for `jq` aggregation (auto-wiped on exit); prompts before `create_refund` / `cancel_subscription`. | [examples/stripe](examples/stripe/README.md) |
-| **Gmail** | *"Triage unread emails from the past 7 days and summarize action items."* | Redacts phone numbers, cards, SSNs, tokens, and keys inside email bodies; spills bulk inbox searches locally; blocks `*delete*` and requires confirmation for `send_email`. | [examples/gmail](examples/gmail/README.md) |
+| **PostgreSQL** | *"Query 5,000 customer rows and summarize revenue by tier without leaking PII."* | Keeps `DATABASE_URI` out of agent shells via `--env-from`; spills large `execute_sql` results to `0600` local disk for `jq` aggregation; redacts customer PII and blocks/gates `DELETE`/`DROP`/`UPDATE`. | [examples/postgres](examples/postgres/README.md) |
 
 ---
 
