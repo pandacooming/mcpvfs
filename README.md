@@ -1,5 +1,10 @@
 # mcpvfs
 
+[![CI](https://github.com/pandacooming/mcpvfs/actions/workflows/ci.yml/badge.svg)](https://github.com/pandacooming/mcpvfs/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pandacooming/mcpvfs)](https://github.com/pandacooming/mcpvfs/releases/latest)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/pandacooming/mcpvfs)](go.mod)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 **Keep raw data & secrets on your machine — never flood cloud LLMs.**
 
 `mcpvfs` mounts any MCP server as a **read-only local filesystem** (macOS driverless NFSv3 + Linux pure-Go FUSE, single zero-CGO binary). Coding agents like **Claude Code, Codex CLI, and Cursor** discover tools lazily, process raw data locally with `jq`/`python3`, and stay strictly behind a **4-layer local privacy shield**.
@@ -60,7 +65,17 @@ Traditional MCP clients dump hundreds of tool schemas and entire megabytes of ra
 
 ## Quickstart
 
-### Install or build from source (Go 1.25+, zero CGO)
+### Install
+
+**Prebuilt binaries (zero CGO, macOS & Linux `amd64`/`arm64`)**: download from [GitHub Releases](https://github.com/pandacooming/mcpvfs/releases/latest):
+
+```bash
+# Example (macOS Apple Silicon):
+curl -sSL https://github.com/pandacooming/mcpvfs/releases/latest/download/mcpvfs_0.1.0_darwin_arm64.tar.gz | tar -xz mcpvfs
+chmod +x mcpvfs && sudo mv mcpvfs /usr/local/bin/
+```
+
+**Or install / build with Go 1.25+**:
 
 ```bash
 go install github.com/pandacooming/mcpvfs/cmd/mcpvfs@latest
