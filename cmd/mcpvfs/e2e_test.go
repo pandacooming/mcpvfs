@@ -422,14 +422,22 @@ func TestE2EPrivatePrivacyShieldSpillRedactAndWipe(t *testing.T) {
 		t.Errorf("under --private, spilled file should be redacted by default unless --raw-spill is passed")
 	}
 
-	// 4. Verify audit log recorded redacted tool call, spilled call, AND resource read!
+	// 4. Verify audit log recorded redacted tool call and spilled call; live VFS mounts also audit resource reads,
+	// while static --dir-mode materialization intentionally omits fake startup resource audit entries.
 	auditBytes, err := os.ReadFile(auditLog)
 	if err != nil {
 		t.Fatalf("read audit log: %v", err)
 	}
 	auditText := string(auditBytes)
-	if !strings.Contains(auditText, `"redacted":3`) || !strings.Contains(auditText, `"spilled":true`) || !strings.Contains(auditText, `"tool":"resource:docs://notes/contact.txt"`) {
-		t.Errorf("expected audit log to record redacted count, spilled flag, and resource read:\n%s", auditText)
+	if !strings.Contains(auditText, `"redacted":3`) || !strings.Contains(auditText, `"spilled":true`) {
+		t.Errorf("expected audit log to record redacted count and spilled flag:\n%s", auditText)
+	}
+	if backendFlag != "--dir-mode" {
+		if !strings.Contains(auditText, `"tool":"resource:docs://notes/contact.txt"`) {
+			t.Errorf("expected live mount audit log to record resource read:\n%s", auditText)
+		}
+	} else if strings.Contains(auditText, `"tool":"resource:docs://notes/contact.txt"`) {
+		t.Errorf("dir-mode startup materialization should not record fake resource allow audit entries:\n%s", auditText)
 	}
 
 	// 5. Run `mcpvfs unmount <mountDir>` -> MUST gracefully stop daemon AND auto-wipe spilled file!
