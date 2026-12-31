@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,42 @@ import (
 )
 
 const maxStdioLineBytes = 32 * 1024 * 1024
+
+// MCP protocol negotiation (handshake era). We propose the newest version we
+// support and accept the server's counter-offer only if it is in the supported
+// set; anything else disconnects with the returned version named, rather than
+// silently speaking the wrong semantics. 2024-11-05 predates Streamable HTTP,
+// so it is accepted over stdio only. The stateless 2026-07-28 revision (no
+// initialize handshake) is not supported yet.
+const (
+	proposedProtocolVersion = "2025-11-25"
+	modernProtocolVersion   = "2026-07-28"
+	legacyStdioVersion      = "2024-11-05"
+)
+
+var supportedProtocolVersions = map[string]bool{
+	"2025-11-25": true,
+	"2025-06-18": true,
+	"2025-03-26": true,
+}
+
+func protocolVersionSupported(version string, stdio bool) bool {
+	if supportedProtocolVersions[version] {
+		return true
+	}
+	return stdio && version == legacyStdioVersion
+}
+
+// clientVersion reports the build version for clientInfo, falling back to
+// "dev" for local/development builds where no module version is embedded.
+func clientVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if v := info.Main.Version; v != "" && v != "(devel)" {
+			return v
+		}
+	}
+	return "dev"
+}
 
 // Safe baseline environment variables inherited by stdio MCP subprocesses.
 // Host secrets (AWS_*, OPENAI_API_KEY, MCPVFS_BEARER_TOKEN, proxy credentials, etc.) are NOT
@@ -110,6 +147,24 @@ type Client struct {
 	httpClient *http.Client
 	sessionMu  sync.RWMutex
 	sessionID  string
+
+	// negotiated protocol version from the initialize response
+	protocolMu      sync.RWMutex
+	protocolVersion string
+}
+
+// ProtocolVersion returns the protocol version negotiated during Connect,
+// or "" if negotiation has not completed.
+func (c *Client) ProtocolVersion() string {
+	c.protocolMu.RLock()
+	defer c.protocolMu.RUnlock()
+	return c.protocolVersion
+}
+
+func (c *Client) setProtocolVersion(v string) {
+	c.protocolMu.Lock()
+	c.protocolVersion = v
+	c.protocolMu.Unlock()
 }
 
 type rpcRequest struct {
@@ -174,6 +229,7 @@ func Connect(ctx context.Context, spec ServerSpec, onNotify NotificationHandler)
 						req.Header.Del("Authorization")
 						req.Header.Del("Cookie")
 						req.Header.Del("Mcp-Session-Id")
+						req.Header.Del("MCP-Protocol-Version")
 						for k := range spec.Headers {
 							req.Header.Del(k)
 						}
@@ -190,19 +246,55 @@ func Connect(ctx context.Context, spec ServerSpec, onNotify NotificationHandler)
 	initCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	initParams := map[string]any{
-		"protocolVersion": "2025-03-26",
+		"protocolVersion": proposedProtocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "mcpvfs",
-			"version": "0.1.0",
+			"version": clientVersion(),
 		},
 	}
-	if _, err := c.call(initCtx, "initialize", initParams); err != nil {
+	initResult, err := c.call(initCtx, "initialize", initParams)
+	if err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("initialize %s: %w", spec.Name, err)
 	}
-	_ = c.notify(initCtx, "notifications/initialized", map[string]any{})
+	negotiated, err := parseNegotiatedVersion(initResult)
+	if err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("initialize %s: %w", spec.Name, err)
+	}
+	if !protocolVersionSupported(negotiated, c.httpClient == nil) {
+		_ = c.Close()
+		if negotiated == modernProtocolVersion {
+			return nil, fmt.Errorf("initialize %s: unsupported protocol version %q returned by server: this server uses the %s stateless protocol, which mcpvfs does not support yet", spec.Name, negotiated, modernProtocolVersion)
+		}
+		return nil, fmt.Errorf("initialize %s: unsupported protocol version %q returned by server (supported: 2025-11-25, 2025-06-18, 2025-03-26; 2024-11-05 over stdio only)", spec.Name, negotiated)
+	}
+	c.setProtocolVersion(negotiated)
+	if err := c.notify(initCtx, "notifications/initialized", map[string]any{}); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("notifications/initialized %s: %w", spec.Name, err)
+	}
+	fmt.Fprintf(os.Stderr, "mcpvfs: connected %s (protocol %s)\n", spec.Name, negotiated)
 	return c, nil
+}
+
+// parseNegotiatedVersion extracts protocolVersion from an initialize result.
+// A missing field, empty string, or non-string value is a negotiation
+// failure: guessing a version risks sending a wrong MCP-Protocol-Version
+// header, which strict servers reject with 400.
+func parseNegotiatedVersion(result json.RawMessage) (string, error) {
+	var parsed struct {
+		ProtocolVersion json.RawMessage `json:"protocolVersion"`
+	}
+	if err := json.Unmarshal(result, &parsed); err != nil || len(parsed.ProtocolVersion) == 0 {
+		return "", errors.New("server did not provide a protocol version in its initialize response")
+	}
+	var version string
+	if err := json.Unmarshal(parsed.ProtocolVersion, &version); err != nil || version == "" {
+		return "", errors.New("server did not provide a protocol version in its initialize response")
+	}
+	return version, nil
 }
 
 func (c *Client) Spec() ServerSpec { return c.spec }
@@ -527,6 +619,14 @@ func (c *Client) doHTTP(ctx context.Context, req rpcRequest, isNotification bool
 		httpReq.Header.Set("Mcp-Session-Id", c.sessionID)
 	}
 	c.sessionMu.RUnlock()
+	// The initialize request itself carries no version header (negotiation
+	// has not happened yet); every later request carries the negotiated
+	// version from the initialize response, never the proposed value.
+	if req.Method == "initialize" {
+		httpReq.Header.Del("MCP-Protocol-Version")
+	} else if v := c.ProtocolVersion(); v != "" {
+		httpReq.Header.Set("MCP-Protocol-Version", v)
+	}
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
