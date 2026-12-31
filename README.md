@@ -115,7 +115,7 @@ curl -sSL https://github.com/pandacooming/mcpvfs/releases/latest/download/mcpvfs
 chmod +x mcpvfs && sudo mv mcpvfs /usr/local/bin/
 ```
 
-**Or install / build with Go 1.25+**:
+**Or install / build with Go 1.26.12+**:
 
 ```bash
 go install github.com/pandacooming/mcpvfs/cmd/mcpvfs@latest
