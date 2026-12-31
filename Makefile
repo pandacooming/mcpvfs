@@ -1,4 +1,4 @@
-.PHONY: build test demo cross-build clean
+.PHONY: build test bench demo cross-build clean
 
 BINARY := mcpvfs
 
@@ -8,6 +8,10 @@ build:
 test:
 	go vet ./...
 	go test -v -race -count=1 ./...
+
+# Same-machine baseline only; not a CI gate (CI machine noise).
+bench:
+	go test ./internal/guard/ ./internal/vfs/ ./internal/script/ -run '^$$' -bench . -benchmem
 
 demo: build
 	./$(BINARY) mount --policy prompt-destructive --audit-log /tmp/mcpvfs-audit.jsonl \
