@@ -1,0 +1,2 @@
+go test fuzz v1
+string(" MCPVFS_FUZZ_SECRET_MARKER_9f27")

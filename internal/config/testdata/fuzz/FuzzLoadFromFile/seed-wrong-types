@@ -1,0 +1,2 @@
+go test fuzz v1
+string("{\"mcpServers\":{\"wrong\":{\"command\":123,\"disabled\":\"yes\"}}}")
