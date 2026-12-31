@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
-"""Self-contained mock stdio MCP server for testing mcpvfs locally."""
+"""Self-contained mock stdio MCP server for testing mcpvfs locally.
+
+The initialize counter-offer is configurable via MOCK_MCP_PROTOCOL_VERSION
+(default "2025-11-25"). Special values simulate broken servers:
+"__missing__" omits protocolVersion, "__empty__" sends "", and
+"__nonstring__" sends a number. Any other value is sent verbatim, so
+supported (2025-06-18, 2025-03-26, 2024-11-05) and unsupported
+(e.g. 2026-07-28) counter-offers can both be exercised.
+"""
 import json
+import os
 import sys
 
 ORDERS = [
@@ -157,11 +166,20 @@ for raw_line in sys.stdin:
     params = req.get("params") or {}
 
     if method == "initialize":
-        reply(req_id, {
-            "protocolVersion": "2025-03-26",
+        counter_offer = os.environ.get("MOCK_MCP_PROTOCOL_VERSION", "2025-11-25")
+        result = {
             "capabilities": {"tools": {"listChanged": True}, "resources": {"listChanged": True}},
             "serverInfo": {"name": "mock-orders-mcp", "version": "0.1.0"},
-        })
+        }
+        if counter_offer == "__missing__":
+            pass
+        elif counter_offer == "__empty__":
+            result["protocolVersion"] = ""
+        elif counter_offer == "__nonstring__":
+            result["protocolVersion"] = 20251125
+        else:
+            result["protocolVersion"] = counter_offer
+        reply(req_id, result)
     elif method == "notifications/initialized":
         continue
     elif method == "tools/list":

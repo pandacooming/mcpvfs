@@ -174,6 +174,12 @@ When you press `Ctrl+C` to unmount, all temporary spilled files are automaticall
 
 ---
 
+## MCP Protocol Versions
+
+`mcpvfs` speaks the handshake-era MCP protocol and negotiates the version on every connection: it proposes **`2025-11-25`** in `initialize` and accepts the server's counter-offer if it is one of `2025-11-25`, `2025-06-18`, or `2025-03-26` (`2024-11-05` is also accepted over stdio). A server that answers with any other version — or with no version at all — is disconnected with an error naming the version it returned, instead of silently speaking the wrong semantics. Over Streamable HTTP, every request after `initialize` carries the negotiated version in the `MCP-Protocol-Version` header (stripped on cross-host redirects, like the session id). The negotiated version is printed to stderr on connect, e.g. `mcpvfs: connected docs (protocol 2025-11-25)`.
+
+Servers that only speak the stateless `2026-07-28` revision (no `initialize` handshake) are **not supported yet**; connecting to one fails with an error saying so. Client capabilities are declared empty (`{}`): roots, sampling, and elicitation are not implemented.
+
 ## Importing Existing MCP Configs (`--from`)
 
 `--from auto|claude|cursor|path/to/mcp.json` imports the standard `mcpServers` format used by Claude Desktop, Claude Code, and Cursor. Two parts of that format are worth knowing: environment-variable placeholders and the optional `type` field.
