@@ -60,10 +60,9 @@ jobs:
       - name: Run govulncheck
         run: govulncheck ./...
 
-  # staticcheck 首次接入为报告模式：存量告警分诊完成后再转阻断，见 P6 简报。
+  # staticcheck 阻断式：本地（go1.26.12）零告警，故直接阻断，见 P6 简报。
   staticcheck:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
