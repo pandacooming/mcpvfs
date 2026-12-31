@@ -1,0 +1,25 @@
+# Dependabot version updates only.
+# 仓库设置中的 Dependabot security updates 开关由用户在 GitHub 侧处理；
+# 本文件只管 version updates 的 PR 通道，不开启 security updates。
+# The Dependabot security updates toggle in the repository settings is
+# handled by the repository owner on GitHub.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      go-dependencies:
+        patterns:
+          - "*"
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
