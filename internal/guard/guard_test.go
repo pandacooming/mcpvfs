@@ -657,3 +657,58 @@ func TestSeventhRoundGuardRegressions(t *testing.T) {
 		t.Errorf("NUL-containing binary with application/octet-stream should NOT be treated as text")
 	}
 }
+
+// Regression (found by FuzzRedactJSON, seed d8d23698f021f9b3): a valid JSON
+// value followed by non-JSON trailing content must not be silently truncated
+// to the first value. RedactJSON must reject it so RedactPayload falls back
+// to plain-text redaction over the whole input, keeping redaction idempotent
+// and secrets in the tail redacted.
+func TestRedactJSONTrailingContentNotTruncated(t *testing.T) {
+	g, err := New(Config{Redact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+
+	for _, input := range []string{
+		`0 000-000-0000`,
+		`0 [REDACTED:PHONE]`,
+		`{"a":1} garbage`,
+		`{"a":1} {"b":2}`,
+		`"hi" x`,
+		`truefalse`,
+		`123abc`,
+		`[1,2]]`,
+		// Truncated outer object whose inner span only becomes valid JSON
+		// after plain-text redaction repairs it (FuzzRedactJSON seed
+		// 6ecdfbf7f29350e5): the second pass must not reformat it.
+		"{\"x\":\"\",\"0\":{\"token\":\"\x00\" }",
+		// Invalid JSON repaired into valid JSON by plain-text fallback
+		// (seed 174e7285186efe1c): first pass must already canonicalize.
+		"{\"token\":\"\x00\" }",
+	} {
+		if _, _, ok := g.RedactJSON([]byte(input)); ok {
+			t.Errorf("RedactJSON(%q) accepted trailing content, want ok=false", input)
+		}
+		out, _ := g.RedactPayload([]byte(input), true)
+		out2, _ := g.RedactPayload(out, true)
+		if string(out) != string(out2) {
+			t.Errorf("RedactPayload(%q) not idempotent: first %q, second %q", input, out, out2)
+		}
+	}
+
+	// The tail must survive (redacted), not vanish.
+	out, _ := g.RedactPayload([]byte(`{"a":1} password=hunter2fictional`), true)
+	if strings.Contains(string(out), "hunter2fictional") {
+		t.Errorf("secret in trailing content leaked: %q", out)
+	}
+	if !strings.Contains(string(out), `"a":1`) || !strings.Contains(string(out), "password=") {
+		t.Errorf("trailing content was truncated: %q", out)
+	}
+
+	// Trailing JSON whitespace alone is still valid JSON.
+	out, _, ok := g.RedactJSON([]byte("{\"password\":\"hunter2fictional\"}  \n\t "))
+	if !ok || !json.Valid(out) || strings.Contains(string(out), "hunter2fictional") {
+		t.Errorf("valid JSON with trailing whitespace mishandled: ok=%v out=%q", ok, out)
+	}
+}

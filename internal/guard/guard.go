@@ -592,6 +592,17 @@ func (g *Guard) RedactPayload(in []byte, isJSON bool) ([]byte, int) {
 		if out, n, ok := g.RedactJSON(in); ok {
 			return out, n
 		}
+		out, n := g.RedactBytes(in)
+		// Plain-text fallback can repair invalid JSON into valid JSON
+		// (e.g. a NUL inside a string value redacted to a placeholder).
+		// Canonicalize that result now so a second JSON-mode pass does
+		// not reformat it, keeping redaction idempotent.
+		if json.Valid(out) {
+			if canon, cn, ok := g.RedactJSON(out); ok {
+				return canon, n + cn
+			}
+		}
+		return out, n
 	}
 	return g.RedactBytes(in)
 }
@@ -613,8 +624,12 @@ func (g *Guard) redactJSONDepth(raw []byte, depth int) ([]byte, int, bool) {
 	if err := dec.Decode(&parsed); err != nil {
 		return nil, 0, false
 	}
-	var extra any
-	if err := dec.Decode(&extra); err == nil {
+	// Reject anything after the first JSON value other than JSON whitespace.
+	// A second Decode is not enough: it errors on non-JSON trailing content
+	// (e.g. `{"a":1} garbage`), and treating that error as "no extra content"
+	// would silently truncate the tail. Returning ok=false lets callers fall
+	// back to plain-text redaction over the whole input instead.
+	if rest := bytes.Trim(raw[dec.InputOffset():], " \t\r\n"); len(rest) > 0 {
 		return nil, 0, false
 	}
 
@@ -1016,7 +1031,16 @@ func (g *Guard) redactEmbeddedJSONSpans(s string, depth int) (string, int, bool)
 		found = true
 		cleanPrefix, pn := g.redactPlainText(s[cursor:start])
 		b.WriteString(cleanPrefix)
-		b.Write(cleanMid)
+		if mn == 0 {
+			// Nothing redacted inside the span: keep the original text
+			// instead of the re-serialized form, so formatting (and
+			// duplicate keys) survive and redaction stays idempotent
+			// even when a previous plain-text pass repaired invalid
+			// JSON into a valid embedded span.
+			b.WriteString(s[start:end])
+		} else {
+			b.Write(cleanMid)
+		}
 		total += pn + mn
 		cursor = end
 	}
