@@ -103,6 +103,7 @@ Mount Options:
   --spill-dir <dir>         Directory for locally spilled tool outputs (auto-wiped on unmount unless --keep-spill)
   --spill-always <glob>     Always spill matching tools to local disk regardless of size (repeatable, e.g. 'list_*')
   --keep-spill              Keep locally spilled files on disk after unmount
+  --no-spill-reap           Do not reap stale managed spill dirs left by a crashed/SIGKILLed mcpvfs at mount startup
   --allow <glob>            Only expose/allow matching tools (repeatable, e.g. 'list_*' or 'prod:read_*')
   --deny <glob>             Hide and block matching tools (repeatable, e.g. '*delete*')
   --policy <preset>         Built-in safety preset: read-only, deny-destructive, prompt-destructive, prompt-all
@@ -153,6 +154,7 @@ type mountArgs struct {
 	spillDir          string
 	spillAlways       []string
 	keepSpill         bool
+	noSpillReap       bool
 	timeout           time.Duration
 	allowPartialMount bool
 	denyResources     bool
@@ -346,6 +348,8 @@ func parseMountArgs(args []string) (mountArgs, error) {
 				out.spillAlways = append(out.spillAlways, v)
 			case "--keep-spill":
 				out.keepSpill = true
+			case "--no-spill-reap":
+				out.noSpillReap = true
 			case "--allow":
 				v, err := needVal()
 				if err != nil {
@@ -667,7 +671,7 @@ func isMcpvfsMountFlag(arg string) bool {
 	}
 	switch key {
 	case "--private", "--redact", "--redact-spilled", "--raw-spill", "--redact-pattern",
-		"--max-inline-bytes", "--spill-dir", "--spill-always", "--keep-spill",
+		"--max-inline-bytes", "--spill-dir", "--spill-always", "--keep-spill", "--no-spill-reap",
 		"--allow", "--deny", "--policy", "--policy-cmd", "--audit-log",
 		"--deny-resources", "--max-resource-bytes", "--from", "--partial",
 		"--backend", "--dir-mode", "--bearer-token-env", "--env-from":
@@ -680,6 +684,14 @@ func cmdMount(args []string) error {
 	cfg, err := parseMountArgs(args)
 	if err != nil {
 		return err
+	}
+
+	// Reap managed spill dirs left by a crashed/SIGKILLed mcpvfs before
+	// creating this mount's guard, whether or not this mount spills.
+	// Only dirs proven to be mcpvfs-created and owner-dead are removed;
+	// failures warn but never block startup.
+	if !cfg.noSpillReap {
+		guard.ReapStaleSpillDirs(os.TempDir(), os.Stderr)
 	}
 
 	helperBin, err := os.Executable()
