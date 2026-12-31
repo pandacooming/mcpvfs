@@ -174,6 +174,61 @@ When you press `Ctrl+C` to unmount, all temporary spilled files are automaticall
 
 ---
 
+## Importing Existing MCP Configs (`--from`)
+
+`--from auto|claude|cursor|path/to/mcp.json` imports the standard `mcpServers` format used by Claude Desktop, Claude Code, and Cursor. Two parts of that format are worth knowing: environment-variable placeholders and the optional `type` field.
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer ${DOCS_API_TOKEN}" }
+    },
+    "local": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "some-mcp-server"],
+      "env": { "API_MODE": "${API_MODE:-production}" }
+    }
+  }
+}
+```
+
+### Environment-variable placeholders
+
+Placeholders are expanded from the environment `mcpvfs` itself is launched with, at import time and **by name only** — the same posture as `--env-from` / `--bearer-token-env`, so secrets stay out of the config file, `ps`, and shell history. Expanded values are never echoed in error messages or warnings.
+
+| Syntax | Meaning |
+| --- | --- |
+| `${VAR}` | Value of `VAR`. If `VAR` is **not set, import fails** (see below); set-but-empty expands to an empty string. |
+| `${VAR:-default}` | Value of `VAR`, or the literal `default` when `VAR` is unset **or empty**. The default may be empty (`${VAR:-}`) and is never itself expanded. |
+| `$${VAR}` | Escape: the literal text `${VAR}`, with no environment lookup. |
+| `$VAR` | Left as-is. Bare `$VAR` is **not** expanded, so passwords and arguments containing `$` are not mangled. |
+
+- **Where expansion applies:** `command`, each `args` element, `env` **values**, `url`, and `headers` **values** — including mixed forms like `Bearer ${TOKEN}` or `https://${HOST}/mcp`, and multiple placeholders per field. Server names, `env`/`headers` **keys**, `type`, and unknown fields are not expanded.
+- **Undefined variables fail loudly**, never silently as an empty string or a literal `${VAR}` that would fail auth later: `server "docs": headers.Authorization: environment variable "DOCS_API_TOKEN" is not set`. The message names only the server, field, and variable — never any value. With `--from auto|claude|cursor` the offending file is skipped with that warning; an explicit `--from path` fails immediately.
+- **Malformed placeholders are errors**, not silently kept: `${`, `${}`, `${1X}`, `${VAR:}`, and `${VAR-default}` (missing colon) all fail import. Variable names are `[A-Za-z_][A-Za-z0-9_]*`, and expanded values are inserted verbatim without being re-expanded.
+- **`disabled: true` servers are skipped entirely** — their placeholders are not expanded and their `type` is not validated, so a disabled entry with an unset variable cannot block the rest of the import.
+- After expansion, a non-empty `url` must start with `http://` or `https://`, and a `command` that expands to an empty string is an error naming the server and variable.
+
+### The `type` field
+
+`type` is optional (values are case-insensitive). When present it is checked against `command`/`url` before expansion, so a mismatched entry fails at import with the server and contradictory field named instead of connecting over the wrong transport:
+
+| `type` | Requirement |
+| --- | --- |
+| *(omitted)* | Inferred as before: `url` means Streamable HTTP, otherwise `command` means stdio; if both are present `url` wins, if neither the entry is skipped. |
+| `stdio` | `command` required, `url` must be absent. |
+| `http` / `streamable-http` | `url` required, `command` must be absent. |
+| `sse` / `ws` / `websocket` | **Not supported** — rejected with an explicit error suggesting Streamable HTTP (`type: "http"`) or stdio, never silently treated as HTTP. |
+| anything else | Rejected, with the allowed values (`stdio`, `http`, `streamable-http`) listed. |
+
+> **Behavior change for existing configs:** a literal `${...}` in an imported config used to be passed through untouched; it is now expanded, and an unset variable or malformed placeholder fails the import. Write `$${VAR}` where you really mean the literal text. Likewise, a non-`http(s)://` `url` (literal or expanded) is now rejected at import time rather than at connect time — without echoing the URL, which may contain an expanded secret.
+
+---
+
 ## Local Privacy Shield Flags
 
 | Flag | Description |
