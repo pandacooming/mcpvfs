@@ -1037,6 +1037,18 @@ var diffCorpusFragments = []string{
 	"client_secret=fixture-client-secret credential=fixture-credential",
 	"the token economy and password hygiene article",
 	"search?q=fixture&page=2&sort=asc",
+	".token=fixture-dot-token",
+	"xtoken=fixture-x-token",
+	"a-token=fixture-a-token",
+	"abc123token=fixture-num-token",
+	"xsecretx=fixture-x-secret",
+	"note=password=fixture-nested-pass",
+	"password_updated_at=\"password=fixture-inner\"",
+	"\"password\"=\"x\"token=fixture-after-quote",
+	"client_secret=fixture-client-secret-2",
+	"telephone=4155550132 cellphone=4155550132",
+	"myphone=4155550132 xphone=4155550132",
+	"max_tokens=\"token=fixture-inner-token\"",
 }
 
 func TestRedactDifferentialEquivalence(t *testing.T) {
@@ -1077,6 +1089,13 @@ func TestRedactDifferentialEquivalence(t *testing.T) {
 			for j, b := range diffCorpusFragments {
 				check(gname, g, a+seps[(i+j)%len(seps)]+b)
 			}
+		}
+		// Long inputs exercise the candidate-anchored KV fast path
+		// (only used above a length threshold) against the reference.
+		pad := strings.Repeat("clean filler text with ordinary words and numbers 12345. ", 8)
+		for _, frag := range diffCorpusFragments {
+			check(gname, g, pad+frag+" "+pad)
+			check(gname, g, frag+" "+pad+frag)
 		}
 		for i := 0; i < len(diffCorpusFragments); i += 3 {
 			a := diffCorpusFragments[i]
