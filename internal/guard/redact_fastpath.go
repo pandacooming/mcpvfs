@@ -319,16 +319,23 @@ func matchGroup(s string, idx []int, i int) string {
 //
 //   - Every match of either rule contains a keyword, and every keyword
 //     contains one of the needles below (same argument as the prescreen).
-//   - The match key is a run of key characters [A-Za-z0-9_.-] containing
-//     that needle, optionally preceded by a quote. The match therefore
-//     starts either at the start of that run or at the quote before it:
-//     starting inside the run cannot produce a match that starting at the
-//     run start would not also produce at an earlier position (branch
-//     conditions are properties of the whole key run: containing a
-//     branch-1 keyword, ending in a separated trailing token, ending in a
-//     camel-case Token, or being exactly a bare token/pass/pwd/auth word,
-//     whose preceding character is then necessarily a non-word character
-//     because word characters are all key characters).
+//   - The match key contains that needle and is optionally preceded by a
+//     quote. Where the match can start depends on the branch, so the
+//     candidate set includes both starts below (each with its preceding
+//     quote position, if any):
+//   - start of the key-character run [A-Za-z0-9_.-] containing the
+//     needle: covers the inline-KV branches whose key charset is the
+//     full run charset (keyword-containing keys and separated trailing
+//     token/pass/pwd/auth keys) and the phone-KV key, whose conditions
+//     are properties of the whole run; a bare token/pass/pwd/auth word
+//     is either the whole run or follows a separator inside it, in
+//     which case the separated-trailing branch matches from the run
+//     start at an earlier position.
+//   - start of the alphanumeric sub-run containing the needle: covers
+//     the inline-KV camel branch [A-Za-z0-9]+(?:Token|Tokens|Pass|Pwd|
+//     Auth), whose key charset excludes the separators, so a match can
+//     start after a separator inside the run (foo.barToken=... starts
+//     at barToken, and anchoring only at foo would miss it).
 //   - Candidates are tried in ascending order; the first anchored match is
 //     the leftmost match. After any match (applied or declined by the
 //     callback, mirroring FindAll consumption) scanning resumes at the
@@ -364,16 +371,24 @@ func isKVKeyChar(c byte) bool {
 
 // scanKVCandidates returns candidate match starts (ascending, deduplicated)
 // for a KV rule: for each needle occurrence, the start of the key-character
-// run containing it, plus the preceding quote position if any.
+// run containing it and the start of the alphanumeric sub-run containing
+// it, each plus the preceding quote position if any. See the candidate
+// argument above for why both starts are needed.
 func scanKVCandidates(s string, needles []string) []int {
 	var candidates []int
 	add := func(start int) {
-		for _, prev := range candidates[max(0, len(candidates)-2):] {
+		for _, prev := range candidates[max(0, len(candidates)-6):] {
 			if prev == start {
 				return
 			}
 		}
 		candidates = append(candidates, start)
+	}
+	addWithQuote := func(start int) {
+		if start > 0 && (s[start-1] == '"' || s[start-1] == '\'') {
+			add(start - 1)
+		}
+		add(start)
 	}
 	for i := 0; i < len(s); i++ {
 		c := lowerASCII(s[i])
@@ -388,14 +403,20 @@ func scanKVCandidates(s string, needles []string) []int {
 			for runStart > 0 && isKVKeyChar(s[runStart-1]) {
 				runStart--
 			}
-			if runStart > 0 && (s[runStart-1] == '"' || s[runStart-1] == '\'') {
-				add(runStart - 1)
+			addWithQuote(runStart)
+			subStart := i
+			for subStart > 0 && isAlnumASCII(s[subStart-1]) {
+				subStart--
 			}
-			add(runStart)
+			addWithQuote(subStart)
 			break
 		}
 	}
 	return candidates
+}
+
+func isAlnumASCII(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 // replaceKVCandidates runs an anchored KV rule at candidate starts,

@@ -1049,6 +1049,23 @@ var diffCorpusFragments = []string{
 	"telephone=4155550132 cellphone=4155550132",
 	"myphone=4155550132 xphone=4155550132",
 	"max_tokens=\"token=fixture-inner-token\"",
+	// Separator + camel-tail keys: the inline-KV camel branch match
+	// starts at the alphanumeric sub-run, not the key run start.
+	// Regression for the Lander-found long-input leak; the long-pad
+	// differential cases below exercise these through the anchored path.
+	"foo.barToken=fixture-secret-value",
+	"foo-barToken=fixture-secret-value",
+	"foo_barToken=fixture-secret-value",
+	"foo.barPass=fixture-secret-value",
+	"foo.barAuth=fixture-secret-value",
+	"foo.barPwd=fixture-secret-value",
+	"foo.barTokens=fixture-secret-value",
+	"\"foo.barToken\"=fixture-secret-value",
+	"foo.\"barToken\"=fixture-secret-value",
+	"a.b.cToken=fixture-secret-value",
+	"foo.123Token=fixture-secret-value",
+	"foo.barphone=4155550132",
+	"foo-barphone=4155550132",
 }
 
 func TestRedactDifferentialEquivalence(t *testing.T) {
