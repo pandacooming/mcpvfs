@@ -72,7 +72,12 @@ type SpillReceipt struct {
 type Guard struct {
 	cfg          Config
 	managedSpill bool
-	salt         [16]byte
+	// spillLock is the open owner-lock file inside a managed spill dir,
+	// flock'ed for the Guard's lifetime so a later mount can tell a live
+	// instance from a crashed one's leftover. Nil for custom --spill-dir
+	// (never marked or reaped) and on non-unix platforms.
+	spillLock *os.File
+	salt      [16]byte
 
 	mu            sync.Mutex
 	closed        bool
@@ -250,6 +255,16 @@ func New(cfg Config) (*Guard, error) {
 				_ = os.RemoveAll(dir)
 				return nil, fmt.Errorf("chmod spill dir: %w", err)
 			}
+			// Mark ownership (lock first, then marker) before the dir is
+			// used, so a later mount can reap it if this process dies
+			// without running Close. Any failure removes the half-made
+			// dir rather than leaving an unmarked or half-marked one.
+			lockFile, err := createSpillOwnerMark(dir, cfg.KeepSpillOnExit)
+			if err != nil {
+				_ = os.RemoveAll(dir)
+				return nil, err
+			}
+			g.spillLock = lockFile
 			g.cfg.SpillDir = dir
 			g.managedSpill = true
 		} else {
@@ -497,6 +512,9 @@ func (g *Guard) Close() error {
 	g.mu.Lock()
 	if g.cfg.KeepSpillOnExit {
 		g.mu.Unlock()
+		// Directory and marker stay (marker says keep_spill, so the
+		// reaper skips it forever); only the lock is released.
+		g.releaseSpillLock()
 		return nil
 	}
 	files := make([]string, 0, len(g.spilledFiles))
@@ -511,9 +529,28 @@ func (g *Guard) Close() error {
 		_ = os.Remove(f)
 	}
 	if g.managedSpill && g.cfg.SpillDir != "" {
-		return os.RemoveAll(g.cfg.SpillDir)
+		// Remove the directory while still holding the lock, then
+		// release it: a concurrent reaper either sees the lock held
+		// (skip) or the directory already gone.
+		err := os.RemoveAll(g.cfg.SpillDir)
+		g.releaseSpillLock()
+		return err
 	}
+	g.releaseSpillLock()
 	return nil
+}
+
+// releaseSpillLock unlocks and closes the managed spill owner lock, if
+// any. Safe to call more than once.
+func (g *Guard) releaseSpillLock() {
+	g.mu.Lock()
+	lockFile := g.spillLock
+	g.spillLock = nil
+	g.mu.Unlock()
+	if lockFile != nil {
+		_ = unlockSpillFile(lockFile)
+		_ = lockFile.Close()
+	}
 }
 
 // RedactSchema redacts documentation/example/default metadata inside a JSON Schema
