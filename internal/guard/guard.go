@@ -908,21 +908,92 @@ func singularizeToken(tok string) string {
 	return tok
 }
 
+// forEachIdentifierToken yields the lowercased identifier tokens of name,
+// with the same splitting rules as splitIdentifierTokens. ASCII names (the
+// overwhelmingly common case for JSON keys) are scanned in place: tokens
+// without uppercase letters are substrings of the input, so classification
+// allocates nothing. Non-ASCII names fall back to splitIdentifierTokens,
+// preserving the original unicode behavior exactly.
+func forEachIdentifierToken(name string, fn func(tok string)) {
+	for i := 0; i < len(name); i++ {
+		if name[i] >= 0x80 {
+			for _, tok := range splitIdentifierTokens(name) {
+				fn(tok)
+			}
+			return
+		}
+	}
+	isUpper := func(c byte) bool { return c >= 'A' && c <= 'Z' }
+	isLower := func(c byte) bool { return c >= 'a' && c <= 'z' }
+	start := -1
+	hasUpper := false
+	flush := func(end int) {
+		tok := name[start:end]
+		if hasUpper {
+			tok = strings.ToLower(tok)
+		}
+		fn(tok)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !isLower(c) && !isUpper(c) && !(c >= '0' && c <= '9') {
+			if start >= 0 {
+				flush(i)
+				start = -1
+			}
+			continue
+		}
+		if start < 0 {
+			start = i
+			hasUpper = isUpper(c)
+			continue
+		}
+		if isUpper(c) {
+			prev := name[i-1]
+			nextIsLower := i+1 < len(name) && isLower(name[i+1])
+			if isLower(prev) || (isUpper(prev) && nextIsLower) {
+				flush(i)
+				start = i
+				hasUpper = true
+				continue
+			}
+			hasUpper = true
+		}
+	}
+	if start >= 0 {
+		flush(len(name))
+	}
+}
+
 func isSensitiveKey(k string) bool {
-	tokens := splitIdentifierTokens(k)
-	if len(tokens) == 0 {
+	count := 0
+	var last, secondLast, prevSing string
+	singleHit, pairHit := false, false
+	forEachIdentifierToken(k, func(tok string) {
+		count++
+		secondLast = last
+		last = tok
+		sing := singularizeToken(tok)
+		if sensitiveSingleTokens[tok] || sensitiveSingleTokens[sing] {
+			singleHit = true
+		}
+		if count > 1 && sensitiveTokenPairs[[2]string{prevSing, sing}] {
+			pairHit = true
+		}
+		prevSing = sing
+	})
+	if count == 0 {
 		return false
 	}
-	lastTok := tokens[len(tokens)-1]
-	lastSing := singularizeToken(lastTok)
+	lastSing := singularizeToken(last)
 
 	// Multi-token metadata keys like password_updated_at, secret_name, authorization_status,
 	// credit_card_brand, cookie_policy are metadata rather than secret values.
-	if len(tokens) >= 2 && nonSecretMetaSuffixes[lastTok] {
+	if count >= 2 && nonSecretMetaSuffixes[last] {
 		return false
 	}
 	// Exclude LLM token counters (max_tokens, prompt_tokens, completion_tokens, total_tokens, etc.).
-	if len(tokens) >= 2 && lastSing == "token" && llmTokenCountPrefixes[tokens[len(tokens)-2]] {
+	if count >= 2 && lastSing == "token" && llmTokenCountPrefixes[secondLast] {
 		return false
 	}
 	// Trailing credential token (token, pass, pwd, auth) catches api_token, oauth_token, github_token,
@@ -930,41 +1001,31 @@ func isSensitiveKey(k string) bool {
 	if sensitiveTrailingTokens[lastSing] {
 		return true
 	}
-	for _, tok := range tokens {
-		if sensitiveSingleTokens[tok] || sensitiveSingleTokens[singularizeToken(tok)] {
-			return true
-		}
-	}
-	for i := 0; i+1 < len(tokens); i++ {
-		a := singularizeToken(tokens[i])
-		b := singularizeToken(tokens[i+1])
-		if sensitiveTokenPairs[[2]string{a, b}] {
-			return true
-		}
-	}
-	return false
+	return singleHit || pairHit
 }
 
 func isPhoneKey(k string) bool {
-	tokens := splitIdentifierTokens(k)
-	if len(tokens) == 0 {
+	count := 0
+	var last, prev string
+	phoneHit, cellPair := false, false
+	forEachIdentifierToken(k, func(tok string) {
+		count++
+		last = tok
+		if phoneExactTokens[tok] || phoneExactTokens[singularizeToken(tok)] {
+			phoneHit = true
+		}
+		if prev == "cell" && (tok == "phone" || tok == "number" || tok == "num") {
+			cellPair = true
+		}
+		prev = tok
+	})
+	if count == 0 {
 		return false
 	}
-	if len(tokens) >= 2 && (nonSecretMetaSuffixes[tokens[len(tokens)-1]] || tokens[len(tokens)-1] == "code") {
+	if count >= 2 && (nonSecretMetaSuffixes[last] || last == "code") {
 		return false
 	}
-	for _, tok := range tokens {
-		s := singularizeToken(tok)
-		if phoneExactTokens[tok] || phoneExactTokens[s] {
-			return true
-		}
-	}
-	for i := 0; i+1 < len(tokens); i++ {
-		if tokens[i] == "cell" && (tokens[i+1] == "phone" || tokens[i+1] == "number" || tokens[i+1] == "num") {
-			return true
-		}
-	}
-	return false
+	return phoneHit || cellPair
 }
 
 // RedactBytes masks secrets and PII in plain text bytes when enabled.
@@ -1118,154 +1179,210 @@ func findEmbeddedJSONSpan(s string) (start, end int, ok bool) {
 }
 
 func (g *Guard) redactPlainText(s string) (string, int) {
+	// Prescreen: skip rules whose necessary conditions are absent (see
+	// redact_fastpath.go for the per-rule argument). Custom patterns and
+	// non-ASCII input always run the full rule set, as before.
+	full := len(g.cfg.CustomPatterns) > 0
+	var pre redactPrescreen
+	if !full {
+		pre = prescreenRedact(s)
+		full = pre.fallbackToFull
+	}
+	run := func(flag uint32) bool { return full || pre.flags&flag != 0 }
+
 	total := 0
+	apply := func(re *regexp.Regexp, fn func(s string, idx []int) (string, bool)) {
+		var n int
+		s, n = replaceRuleMatches(s, re, fn)
+		total += n
+	}
 	replace := func(re *regexp.Regexp, tag string) {
-		s = re.ReplaceAllStringFunc(s, func(_ string) string {
-			total++
-			return tag
-		})
+		apply(re, func(string, []int) (string, bool) { return tag, true })
 	}
 	replaceWithPrefix := func(re *regexp.Regexp, tag string) {
-		s = re.ReplaceAllStringFunc(s, func(match string) string {
-			sub := re.FindStringSubmatch(match)
-			if len(sub) != 3 {
-				return match
-			}
-			total++
-			return sub[1] + tag
+		apply(re, func(s string, idx []int) (string, bool) {
+			return matchGroup(s, idx, 1) + tag, true
 		})
 	}
 
-	replace(rePrivateKey, "[REDACTED:PRIVATE_KEY]")
-	replace(reTruncatedPrivateKey, "[REDACTED:PRIVATE_KEY]")
-	replaceWithPrefix(reJWT, "[REDACTED:JWT]")
-	replaceWithPrefix(reAPIKey, "[REDACTED:SECRET]")
-	s = reCredURL.ReplaceAllStringFunc(s, func(match string) string {
-		total++
-		if idx := strings.Index(match, "://"); idx != -1 {
-			return match[:idx+3] + "[REDACTED:CREDENTIALS]@"
-		}
-		return "[REDACTED:CRED_URL]"
-	})
-	s = reOpaqueCred.ReplaceAllStringFunc(s, func(match string) string {
-		sub := reOpaqueCred.FindStringSubmatch(match)
-		if len(sub) != 3 {
-			return match
-		}
-		total++
-		return sub[1] + ":[REDACTED:CREDENTIALS]@"
-	})
-	s = reCookieHeader.ReplaceAllStringFunc(s, func(match string) string {
-		sub := reCookieHeader.FindStringSubmatch(match)
-		if len(sub) != 3 || reRedactedExact.MatchString(strings.TrimSpace(sub[2])) {
-			return match
-		}
-		total++
-		return sub[1] + "[REDACTED:SECRET]"
-	})
-	s = reAuthHeaderKV.ReplaceAllStringFunc(s, func(match string) string {
-		sub := reAuthHeaderKV.FindStringSubmatch(match)
-		if len(sub) != 4 || reRedactedExact.MatchString(strings.TrimSpace(sub[3])) {
-			return match
-		}
-		total++
-		return sub[1] + "[REDACTED:TOKEN]"
-	})
-	s = reAuthHeader.ReplaceAllStringFunc(s, func(match string) string {
-		total++
-		parts := strings.Fields(match)
-		if len(parts) > 0 {
-			return parts[0] + " [REDACTED:TOKEN]"
-		}
-		return "[REDACTED:TOKEN]"
-	})
-	s = reEscapedKV.ReplaceAllStringFunc(s, func(match string) string {
-		sub := reEscapedKV.FindStringSubmatch(match)
-		if len(sub) != 6 || !isSensitiveKey(sub[2]) || reRedactedExact.MatchString(sub[4]) {
-			return match
-		}
-		total++
-		return sub[1] + sub[2] + sub[3] + "[REDACTED:SECRET]" + sub[5]
-	})
-	// Handle truncated/malformed JSON arrays under sensitive keys (e.g. `"passwords": ["s3cr3t", "p2"`).
-	s = reTruncatedArrayKV.ReplaceAllStringFunc(s, func(match string) string {
-		sub := reTruncatedArrayKV.FindStringSubmatch(match)
-		if len(sub) != 4 || !isSensitiveKey(sub[2]) {
-			return match
-		}
-		inner := reQuotedString.ReplaceAllStringFunc(sub[3], func(q string) string {
-			qsub := reQuotedString.FindStringSubmatch(q)
-			if len(qsub) != 2 || reRedactedExact.MatchString(qsub[1]) {
-				return q
+	if run(prescreenPrivateKey) {
+		replace(rePrivateKey, "[REDACTED:PRIVATE_KEY]")
+		replace(reTruncatedPrivateKey, "[REDACTED:PRIVATE_KEY]")
+	}
+	if run(prescreenJWT) {
+		replaceWithPrefix(reJWT, "[REDACTED:JWT]")
+	}
+	if run(prescreenAPIKey) {
+		replaceWithPrefix(reAPIKey, "[REDACTED:SECRET]")
+	}
+	if run(prescreenCredURL) {
+		apply(reCredURL, func(s string, idx []int) (string, bool) {
+			match := s[idx[0]:idx[1]]
+			if i := strings.Index(match, "://"); i != -1 {
+				return match[:i+3] + "[REDACTED:CREDENTIALS]@", true
 			}
-			total++
-			return `"[REDACTED:SECRET]"`
+			return "[REDACTED:CRED_URL]", true
 		})
-		trailing := ""
-		if strings.HasSuffix(match, "]") {
-			trailing = "]"
+	}
+	if full || (pre.flags&prescreenOpaqueCred != 0 && pre.hasColon) {
+		apply(reOpaqueCred, func(s string, idx []int) (string, bool) {
+			return matchGroup(s, idx, 1) + ":[REDACTED:CREDENTIALS]@", true
+		})
+	}
+	if full || (pre.flags&prescreenCookieHeader != 0 && pre.hasColon) {
+		apply(reCookieHeader, func(s string, idx []int) (string, bool) {
+			if reRedactedExact.MatchString(strings.TrimSpace(matchGroup(s, idx, 2))) {
+				return "", false
+			}
+			return matchGroup(s, idx, 1) + "[REDACTED:SECRET]", true
+		})
+	}
+	if full || (pre.flags&prescreenAuthHeaderKV != 0 && pre.hasColon) {
+		apply(reAuthHeaderKV, func(s string, idx []int) (string, bool) {
+			if reRedactedExact.MatchString(strings.TrimSpace(matchGroup(s, idx, 3))) {
+				return "", false
+			}
+			return matchGroup(s, idx, 1) + "[REDACTED:TOKEN]", true
+		})
+	}
+	if run(prescreenAuthHeader) {
+		apply(reAuthHeader, func(s string, idx []int) (string, bool) {
+			// The match starts with the scheme word; the first field is
+			// the run up to the first whitespace, as strings.Fields
+			// would return for this shape.
+			match := s[idx[0]:idx[1]]
+			word := match
+			for i := 0; i < len(match); i++ {
+				if c := match[i]; c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r' {
+					word = match[:i]
+					break
+				}
+			}
+			if word == "" {
+				return "[REDACTED:TOKEN]", true
+			}
+			return word + " [REDACTED:TOKEN]", true
+		})
+	}
+	if full || pre.hasEscapedQ {
+		apply(reEscapedKV, func(s string, idx []int) (string, bool) {
+			if !isSensitiveKey(matchGroup(s, idx, 2)) || reRedactedExact.MatchString(matchGroup(s, idx, 4)) {
+				return "", false
+			}
+			return matchGroup(s, idx, 1) + matchGroup(s, idx, 2) + matchGroup(s, idx, 3) +
+				"[REDACTED:SECRET]" + matchGroup(s, idx, 5), true
+		})
+	}
+	// Handle truncated/malformed JSON arrays under sensitive keys (e.g. `"passwords": ["s3cr3t", "p2"`).
+	// The historical count is the inner quoted-string redactions only, so
+	// this rule bypasses apply (which counts outer matches) and accumulates
+	// inner hits separately.
+	if full || (pre.hasQuote && pre.hasColon && pre.hasBracket) {
+		innerTotal := 0
+		s, _ = replaceRuleMatches(s, reTruncatedArrayKV, func(s string, idx []int) (string, bool) {
+			if !isSensitiveKey(matchGroup(s, idx, 2)) {
+				return "", false
+			}
+			inner, innerHits := replaceRuleMatches(matchGroup(s, idx, 3), reQuotedString,
+				func(qs string, qidx []int) (string, bool) {
+					if reRedactedExact.MatchString(matchGroup(qs, qidx, 1)) {
+						return "", false
+					}
+					return `"[REDACTED:SECRET]"`, true
+				})
+			innerTotal += innerHits
+			trailing := ""
+			if idx[1] > idx[0] && s[idx[1]-1] == ']' {
+				trailing = "]"
+			}
+			return matchGroup(s, idx, 1) + inner + trailing, true
+		})
+		total += innerTotal
+	}
+	if full || (pre.flags&prescreenInlineKV != 0 && pre.hasColonOrEq) {
+		inlineFn := func(s string, idx []int) (string, bool) {
+			if !isSensitiveKey(matchGroup(s, idx, 2)) {
+				return "", false
+			}
+			val := matchGroup(s, idx, 4)
+			quote := ""
+			if val != "" {
+				quote = `"`
+			} else if matchGroup(s, idx, 5) != "" {
+				val = matchGroup(s, idx, 5)
+				quote = `'`
+			} else {
+				val = matchGroup(s, idx, 6)
+			}
+			if reRedactedExact.MatchString(val) {
+				return "", false
+			}
+			return matchGroup(s, idx, 1) + matchGroup(s, idx, 2) + matchGroup(s, idx, 3) +
+				quote + "[REDACTED:SECRET]" + quote, true
 		}
-		return sub[1] + inner + trailing
-	})
-	s = reInlineKV.ReplaceAllStringFunc(s, func(match string) string {
-		sub := reInlineKV.FindStringSubmatch(match)
-		if len(sub) != 7 || !isSensitiveKey(sub[2]) {
-			return match
-		}
-		val := sub[4]
-		quote := ""
-		if val != "" {
-			quote = `"`
-		} else if sub[5] != "" {
-			val = sub[5]
-			quote = `'`
+		if !full && len(s) >= kvAnchorMinLen {
+			var n int
+			s, n = replaceKVCandidates(s, reInlineKVAnchored, scanKVCandidates(s, inlineKVNeedles), inlineFn)
+			total += n
 		} else {
-			val = sub[6]
+			apply(reInlineKV, inlineFn)
 		}
-		if reRedactedExact.MatchString(val) {
-			return match
+	}
+	if full || (pre.flags&prescreenPhoneKV != 0 && pre.hasColonOrEq) {
+		phoneFn := func(s string, idx []int) (string, bool) {
+			if !isPhoneKey(matchGroup(s, idx, 2)) {
+				return "", false
+			}
+			val := matchGroup(s, idx, 4)
+			quote := ""
+			isNum := false
+			if val != "" {
+				quote = `"`
+			} else if matchGroup(s, idx, 5) != "" {
+				val = matchGroup(s, idx, 5)
+				quote = `'`
+			} else {
+				val = matchGroup(s, idx, 6)
+				isNum = true
+			}
+			if !isPlausiblePhoneString(val, isNum) {
+				return "", false
+			}
+			return matchGroup(s, idx, 1) + matchGroup(s, idx, 2) + matchGroup(s, idx, 3) +
+				quote + "[REDACTED:PHONE]" + quote, true
 		}
-		total++
-		return sub[1] + sub[2] + sub[3] + quote + "[REDACTED:SECRET]" + quote
-	})
-	s = rePhoneKV.ReplaceAllStringFunc(s, func(match string) string {
-		sub := rePhoneKV.FindStringSubmatch(match)
-		if len(sub) != 7 || !isPhoneKey(sub[2]) {
-			return match
-		}
-		val := sub[4]
-		quote := ""
-		isNum := false
-		if val != "" {
-			quote = `"`
-		} else if sub[5] != "" {
-			val = sub[5]
-			quote = `'`
+		if !full && len(s) >= kvAnchorMinLen {
+			var n int
+			s, n = replaceKVCandidates(s, rePhoneKVAnchored, scanKVCandidates(s, phoneKVNeedles), phoneFn)
+			total += n
 		} else {
-			val = sub[6]
-			isNum = true
+			apply(rePhoneKV, phoneFn)
 		}
-		if !isPlausiblePhoneString(val, isNum) {
-			return match
-		}
-		total++
-		return sub[1] + sub[2] + sub[3] + quote + "[REDACTED:PHONE]" + quote
-	})
-	replace(reEmail, "[REDACTED:EMAIL]")
-	replace(reSSN, "[REDACTED:SSN]")
-	replace(rePhone, "[REDACTED:PHONE]")
-
-	s = reCardCand.ReplaceAllStringFunc(s, func(match string) string {
-		if isPlausibleCardNumber(match) {
-			total++
-			return "[REDACTED:CARD]"
-		}
-		return match
-	})
+	}
+	if full || pre.hasAt {
+		replace(reEmail, "[REDACTED:EMAIL]")
+	}
+	if full || (pre.hasDash && pre.digitCount >= 9) {
+		replace(reSSN, "[REDACTED:SSN]")
+	}
+	if full || pre.digitCount >= 10 {
+		replace(rePhone, "[REDACTED:PHONE]")
+	}
+	if full || pre.digitCount >= 13 {
+		apply(reCardCand, func(s string, idx []int) (string, bool) {
+			if isPlausibleCardNumber(s[idx[0]:idx[1]]) {
+				return "[REDACTED:CARD]", true
+			}
+			return "", false
+		})
+	}
 
 	for _, rule := range g.cfg.CustomPatterns {
 		tag := "[REDACTED:" + rule.Name + "]"
-		replace(rule.Regex, tag)
+		s = rule.Regex.ReplaceAllStringFunc(s, func(_ string) string {
+			total++
+			return tag
+		})
 	}
 
 	return s, total

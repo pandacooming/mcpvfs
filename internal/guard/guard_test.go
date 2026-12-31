@@ -4,8 +4,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 func TestRedactSecretsPIIAndCustomPatterns(t *testing.T) {
@@ -710,5 +712,547 @@ func TestRedactJSONTrailingContentNotTruncated(t *testing.T) {
 	out, _, ok := g.RedactJSON([]byte("{\"password\":\"hunter2fictional\"}  \n\t "))
 	if !ok || !json.Valid(out) || strings.Contains(string(out), "hunter2fictional") {
 		t.Errorf("valid JSON with trailing whitespace mishandled: ok=%v out=%q", ok, out)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Differential equivalence guardrail (P9).
+//
+// diffRefRedactPlainText is a verbatim copy of the pre-optimization
+// redactPlainText implementation (plus the pre-optimization key tokenizers),
+// kept as a reference oracle. The optimized implementation must produce
+// byte-identical output and identical redaction counts on every corpus
+// entry, including near-miss samples for every rule. Golden cases below were
+// generated from the pre-optimization code and spot-checked by hand (e.g.
+// clean text and metadata keys pass through untouched, every planted
+// fixture secret is replaced, and the existing quirk where a card match
+// consumes its trailing space is preserved as-is).
+// ---------------------------------------------------------------------------
+
+func diffRefSplitIdentifierTokens(name string) []string {
+	runes := []rune(name)
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && unicode.IsUpper(r) {
+			prev := runes[i-1]
+			nextIsLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || (unicode.IsUpper(prev) && nextIsLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
+}
+
+func diffRefIsSensitiveKey(k string) bool {
+	tokens := diffRefSplitIdentifierTokens(k)
+	if len(tokens) == 0 {
+		return false
+	}
+	lastTok := tokens[len(tokens)-1]
+	lastSing := singularizeToken(lastTok)
+	if len(tokens) >= 2 && nonSecretMetaSuffixes[lastTok] {
+		return false
+	}
+	if len(tokens) >= 2 && lastSing == "token" && llmTokenCountPrefixes[tokens[len(tokens)-2]] {
+		return false
+	}
+	if sensitiveTrailingTokens[lastSing] {
+		return true
+	}
+	for _, tok := range tokens {
+		if sensitiveSingleTokens[tok] || sensitiveSingleTokens[singularizeToken(tok)] {
+			return true
+		}
+	}
+	for i := 0; i+1 < len(tokens); i++ {
+		a := singularizeToken(tokens[i])
+		b := singularizeToken(tokens[i+1])
+		if sensitiveTokenPairs[[2]string{a, b}] {
+			return true
+		}
+	}
+	return false
+}
+
+func diffRefIsPhoneKey(k string) bool {
+	tokens := diffRefSplitIdentifierTokens(k)
+	if len(tokens) == 0 {
+		return false
+	}
+	if len(tokens) >= 2 && (nonSecretMetaSuffixes[tokens[len(tokens)-1]] || tokens[len(tokens)-1] == "code") {
+		return false
+	}
+	for _, tok := range tokens {
+		s := singularizeToken(tok)
+		if phoneExactTokens[tok] || phoneExactTokens[s] {
+			return true
+		}
+	}
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i] == "cell" && (tokens[i+1] == "phone" || tokens[i+1] == "number" || tokens[i+1] == "num") {
+			return true
+		}
+	}
+	return false
+}
+
+func diffRefRedactPlainText(g *Guard, s string) (string, int) {
+	total := 0
+	replace := func(re *regexp.Regexp, tag string) {
+		s = re.ReplaceAllStringFunc(s, func(_ string) string {
+			total++
+			return tag
+		})
+	}
+	replaceWithPrefix := func(re *regexp.Regexp, tag string) {
+		s = re.ReplaceAllStringFunc(s, func(match string) string {
+			sub := re.FindStringSubmatch(match)
+			if len(sub) != 3 {
+				return match
+			}
+			total++
+			return sub[1] + tag
+		})
+	}
+
+	replace(rePrivateKey, "[REDACTED:PRIVATE_KEY]")
+	replace(reTruncatedPrivateKey, "[REDACTED:PRIVATE_KEY]")
+	replaceWithPrefix(reJWT, "[REDACTED:JWT]")
+	replaceWithPrefix(reAPIKey, "[REDACTED:SECRET]")
+	s = reCredURL.ReplaceAllStringFunc(s, func(match string) string {
+		total++
+		if idx := strings.Index(match, "://"); idx != -1 {
+			return match[:idx+3] + "[REDACTED:CREDENTIALS]@"
+		}
+		return "[REDACTED:CRED_URL]"
+	})
+	s = reOpaqueCred.ReplaceAllStringFunc(s, func(match string) string {
+		sub := reOpaqueCred.FindStringSubmatch(match)
+		if len(sub) != 3 {
+			return match
+		}
+		total++
+		return sub[1] + ":[REDACTED:CREDENTIALS]@"
+	})
+	s = reCookieHeader.ReplaceAllStringFunc(s, func(match string) string {
+		sub := reCookieHeader.FindStringSubmatch(match)
+		if len(sub) != 3 || reRedactedExact.MatchString(strings.TrimSpace(sub[2])) {
+			return match
+		}
+		total++
+		return sub[1] + "[REDACTED:SECRET]"
+	})
+	s = reAuthHeaderKV.ReplaceAllStringFunc(s, func(match string) string {
+		sub := reAuthHeaderKV.FindStringSubmatch(match)
+		if len(sub) != 4 || reRedactedExact.MatchString(strings.TrimSpace(sub[3])) {
+			return match
+		}
+		total++
+		return sub[1] + "[REDACTED:TOKEN]"
+	})
+	s = reAuthHeader.ReplaceAllStringFunc(s, func(match string) string {
+		total++
+		parts := strings.Fields(match)
+		if len(parts) > 0 {
+			return parts[0] + " [REDACTED:TOKEN]"
+		}
+		return "[REDACTED:TOKEN]"
+	})
+	s = reEscapedKV.ReplaceAllStringFunc(s, func(match string) string {
+		sub := reEscapedKV.FindStringSubmatch(match)
+		if len(sub) != 6 || !diffRefIsSensitiveKey(sub[2]) || reRedactedExact.MatchString(sub[4]) {
+			return match
+		}
+		total++
+		return sub[1] + sub[2] + sub[3] + "[REDACTED:SECRET]" + sub[5]
+	})
+	s = reTruncatedArrayKV.ReplaceAllStringFunc(s, func(match string) string {
+		sub := reTruncatedArrayKV.FindStringSubmatch(match)
+		if len(sub) != 4 || !diffRefIsSensitiveKey(sub[2]) {
+			return match
+		}
+		inner := reQuotedString.ReplaceAllStringFunc(sub[3], func(q string) string {
+			qsub := reQuotedString.FindStringSubmatch(q)
+			if len(qsub) != 2 || reRedactedExact.MatchString(qsub[1]) {
+				return q
+			}
+			total++
+			return `"[REDACTED:SECRET]"`
+		})
+		trailing := ""
+		if strings.HasSuffix(match, "]") {
+			trailing = "]"
+		}
+		return sub[1] + inner + trailing
+	})
+	s = reInlineKV.ReplaceAllStringFunc(s, func(match string) string {
+		sub := reInlineKV.FindStringSubmatch(match)
+		if len(sub) != 7 || !diffRefIsSensitiveKey(sub[2]) {
+			return match
+		}
+		val := sub[4]
+		quote := ""
+		if val != "" {
+			quote = `"`
+		} else if sub[5] != "" {
+			val = sub[5]
+			quote = `'`
+		} else {
+			val = sub[6]
+		}
+		if reRedactedExact.MatchString(val) {
+			return match
+		}
+		total++
+		return sub[1] + sub[2] + sub[3] + quote + "[REDACTED:SECRET]" + quote
+	})
+	s = rePhoneKV.ReplaceAllStringFunc(s, func(match string) string {
+		sub := rePhoneKV.FindStringSubmatch(match)
+		if len(sub) != 7 || !diffRefIsPhoneKey(sub[2]) {
+			return match
+		}
+		val := sub[4]
+		quote := ""
+		isNum := false
+		if val != "" {
+			quote = `"`
+		} else if sub[5] != "" {
+			val = sub[5]
+			quote = `'`
+		} else {
+			val = sub[6]
+			isNum = true
+		}
+		if !isPlausiblePhoneString(val, isNum) {
+			return match
+		}
+		total++
+		return sub[1] + sub[2] + sub[3] + quote + "[REDACTED:PHONE]" + quote
+	})
+	replace(reEmail, "[REDACTED:EMAIL]")
+	replace(reSSN, "[REDACTED:SSN]")
+	replace(rePhone, "[REDACTED:PHONE]")
+
+	s = reCardCand.ReplaceAllStringFunc(s, func(match string) string {
+		if isPlausibleCardNumber(match) {
+			total++
+			return "[REDACTED:CARD]"
+		}
+		return match
+	})
+
+	for _, rule := range g.cfg.CustomPatterns {
+		tag := "[REDACTED:" + rule.Name + "]"
+		replace(rule.Regex, tag)
+	}
+
+	return s, total
+}
+
+// diffCorpusFragments holds one hit and at least one near-miss sample per
+// redaction rule, plus clean/unicode/binary edge cases. All secret-shaped
+// values are fictitious fixtures.
+var diffCorpusFragments = []string{
+	"hello world, nothing sensitive here",
+	"",
+	"   ",
+	"plain numbers 12345 and dates 2026-12-31 and ids 17349412345671",
+	"-----BEGIN PRIVATE KEY-----\nRlpaWkZJQ1RJT05BTA==\n-----END PRIVATE KEY-----",
+	"-----BEGIN PRIVATE KEY-----\nRlpaWkZJQ1RJT05BTA==",
+	"-----BEGIN PUBLIC KEY-----\nRlpaWkZJQ1RJT05BTA==\n-----END PUBLIC KEY-----",
+	"the PRIVATE KEY words without armor",
+	"jwt eyJmaXh0dXJlMDAwMDAw.eyJmaXh0dXJlMDAwMDAw.Zml4dHVyZXNpZ25hdHVyZQ end",
+	"jwt eyJshort.eyJshort.short end",
+	"key sk-test-fixture00000000000001 done",
+	"key sk-proj-fixture00000000000001 done",
+	"key ghp_fixture0000000000000001 done",
+	"key AKIAFIXTURE000000001 done",
+	"key AIzaFixture00000000000000000000000000001 done",
+	"key xoxb-fixture0000001 done",
+	"key sk-test-short ghp_short AKIAshort done",
+	"url postgres://fixtureuser:fixturepass@example.invalid/db end",
+	"url https://fixturetokenvalue@example.invalid/path end",
+	"url ssh://git@example.invalid/repo end",
+	"opaque mysql:fixtureuser:fixturepass@example.invalid end",
+	"opaque redis:fixtureuser:fixturepass@example.invalid end",
+	"Cookie: session=fixturesession0000; theme=dark",
+	"Set-Cookie: session=fixturesession0000; HttpOnly",
+	"a cookie recipe without a header",
+	"Authorization: Bearer fixturetokenvalue123456",
+	"Authorization: Digest username=fixture, response=fixturedigest0000",
+	"Bearer fixturetokenvalue123456",
+	"Basic Zml4dHVyZTpmb28=",
+	"Bearer short",
+	`{\"password\":\"fixture-escaped-secret\"}`,
+	`{\"username\":\"fixture-escaped-user\"}`,
+	"password=fixture-password-1",
+	"api_key: sk-test-fixture00000000000001",
+	`"secret": "fixture-quoted-secret"`,
+	"token=fixture-token-1 pass=fixture-pass-1 pwd: fixture-pwd-1 auth=fixture-auth-1",
+	"db_pass=fixture-db-pass redis_auth=fixture-redis-auth",
+	"apiKey=fixture-camel-key accessToken=fixture-camel-token",
+	"max_tokens=4096 prompt_tokens=12 total_tokens=4108",
+	"password_updated_at=2026-12-31 secret_name=fixture authorization_status=ok",
+	"cookie_policy=strict credit_card_brand=fixture",
+	"password=\"line one\nline two fixture\"",
+	`{"passwords": ["fixture-array-1", "fixture-array-2"`,
+	`{"usernames": ["fixture-array-1", "fixture-array-2"`,
+	"phone: +86 138 1234 5678",
+	"mobile=4155550132 whatsapp=+14155550132",
+	"phone_code=415 telephone=123",
+	"contact fixture.user@example.invalid today",
+	"contact user@invalid or a@b.c today",
+	"ssn 123-45-6789 end",
+	"ssn 123-45-678 end",
+	"call +1 415-555-0132 or (415) 555-0132 or 13812345678",
+	"call 415-555-013 or 2026-12-31",
+	"card 4111 1111 1111 1111 end",
+	"card 4111-1111-1111-1111 end",
+	"card 4111 1111 1111 1112 end",
+	"already [REDACTED:SECRET] and [REDACTED:EMAIL] here",
+	"password=[REDACTED:SECRET]",
+	"emp EMP-123456 end",
+	"emp EMP-12345 end",
+	"unicode ☃ snowman and emoji 🔐 and café",
+	"api\u212aey=fixture-kelvin-key",
+	"paſſword=fixture-long-s-pass",
+	"invalid \xff\xfe bytes \x80 here",
+	"tabs\tand\r\nCRLF endings",
+	"cvv=123 cvc: 456 card_number=4111111111111111",
+	"ssh_key=fixture-ssh signing_key=fixture-sign encryption_key=fixture-enc",
+	"client_secret=fixture-client-secret credential=fixture-credential",
+	"the token economy and password hygiene article",
+	"search?q=fixture&page=2&sort=asc",
+	".token=fixture-dot-token",
+	"xtoken=fixture-x-token",
+	"a-token=fixture-a-token",
+	"abc123token=fixture-num-token",
+	"xsecretx=fixture-x-secret",
+	"note=password=fixture-nested-pass",
+	"password_updated_at=\"password=fixture-inner\"",
+	"\"password\"=\"x\"token=fixture-after-quote",
+	"client_secret=fixture-client-secret-2",
+	"telephone=4155550132 cellphone=4155550132",
+	"myphone=4155550132 xphone=4155550132",
+	"max_tokens=\"token=fixture-inner-token\"",
+	// Separator + camel-tail keys: the inline-KV camel branch match
+	// starts at the alphanumeric sub-run, not the key run start.
+	// Regression for the Lander-found long-input leak; the long-pad
+	// differential cases below exercise these through the anchored path.
+	"foo.barToken=fixture-secret-value",
+	"foo-barToken=fixture-secret-value",
+	"foo_barToken=fixture-secret-value",
+	"foo.barPass=fixture-secret-value",
+	"foo.barAuth=fixture-secret-value",
+	"foo.barPwd=fixture-secret-value",
+	"foo.barTokens=fixture-secret-value",
+	"\"foo.barToken\"=fixture-secret-value",
+	"foo.\"barToken\"=fixture-secret-value",
+	"a.b.cToken=fixture-secret-value",
+	"foo.123Token=fixture-secret-value",
+	"foo.barphone=4155550132",
+	"foo-barphone=4155550132",
+}
+
+func TestRedactDifferentialEquivalence(t *testing.T) {
+	custom, err := ParsePattern("EMP_ID=EMP-[0-9]{6}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	guards := map[string]*Guard{}
+	for name, cfg := range map[string]Config{
+		"plain":  {Redact: true},
+		"custom": {Redact: true, CustomPatterns: []PatternRule{custom}},
+	} {
+		g, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer g.Close()
+		guards[name] = g
+	}
+
+	seps := []string{" ", "\n", "; ", " | "}
+	check := func(gname string, g *Guard, in string) {
+		t.Helper()
+		wantOut, wantN := diffRefRedactPlainText(g, in)
+		gotOut, gotN := g.redactPlainText(in)
+		if gotOut != wantOut || gotN != wantN {
+			t.Errorf("[%s] redactPlainText(%q)\n got (%q, %d)\nwant (%q, %d)", gname, in, gotOut, gotN, wantOut, wantN)
+		}
+	}
+
+	for gname, g := range guards {
+		for _, frag := range diffCorpusFragments {
+			check(gname, g, frag)
+			check(gname, g, strings.ToUpper(frag))
+			check(gname, g, strings.ToLower(frag))
+		}
+		for i, a := range diffCorpusFragments {
+			for j, b := range diffCorpusFragments {
+				check(gname, g, a+seps[(i+j)%len(seps)]+b)
+			}
+		}
+		// Long inputs exercise the candidate-anchored KV fast path
+		// (only used above a length threshold) against the reference.
+		pad := strings.Repeat("clean filler text with ordinary words and numbers 12345. ", 8)
+		for _, frag := range diffCorpusFragments {
+			check(gname, g, pad+frag+" "+pad)
+			check(gname, g, frag+" "+pad+frag)
+		}
+		for i := 0; i < len(diffCorpusFragments); i += 3 {
+			a := diffCorpusFragments[i]
+			b := diffCorpusFragments[(i+17)%len(diffCorpusFragments)]
+			c := diffCorpusFragments[(i+41)%len(diffCorpusFragments)]
+			check(gname, g, a+" "+b+"\n"+c)
+		}
+	}
+}
+
+func TestRedactDifferentialKeyClassification(t *testing.T) {
+	parts := []string{
+		"api", "key", "secret", "token", "tokens", "password", "pass", "pwd",
+		"auth", "access", "refresh", "private", "client", "cookie", "session",
+		"id", "card", "number", "credit", "phone", "mobile", "cell", "tel",
+		"max", "prompt", "total", "name", "status", "updated", "at", "code",
+		"user", "count", "ssh", "signing", "encryption", "cvv", "ssn",
+		"credential", "authorization", "whatsapp", "msisdn", "fax", "sms",
+	}
+	keys := []string{"", "x", "APIKey", "apiKey", "accessToken", "maxTokens", "phoneNumber", "cellPhone", "passwords", "secrets", "tokens"}
+	for _, a := range parts {
+		keys = append(keys, a, strings.ToUpper(a))
+		for _, b := range parts {
+			keys = append(keys, a+"_"+b, a+"-"+b, a+"."+b)
+		}
+	}
+	for _, k := range keys {
+		if got, want := isSensitiveKey(k), diffRefIsSensitiveKey(k); got != want {
+			t.Errorf("isSensitiveKey(%q) = %v, want %v", k, got, want)
+		}
+		if got, want := isPhoneKey(k), diffRefIsPhoneKey(k); got != want {
+			t.Errorf("isPhoneKey(%q) = %v, want %v", k, got, want)
+		}
+	}
+}
+
+// Golden outputs generated from the pre-optimization implementation and
+// spot-checked by hand; see the guardrail note above.
+func TestRedactDifferentialGolden(t *testing.T) {
+	g, err := New(Config{Redact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	custom, err := ParsePattern("EMP_ID=EMP-[0-9]{6}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gc, err := New(Config{Redact: true, CustomPatterns: []PatternRule{custom}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gc.Close()
+
+	bytesCases := []struct {
+		in   string
+		want string
+		n    int
+	}{
+		{"hello world, nothing sensitive here", "hello world, nothing sensitive here", 0},
+		{"contact fixture.user@example.invalid or +1 415-555-0132", "contact [REDACTED:EMAIL] or [REDACTED:PHONE]", 2},
+		{"password=fixture-password-1 api_key: sk-test-fixture00000000000001", "password=[REDACTED:SECRET] api_key: [REDACTED:SECRET]", 2},
+		{"Authorization: Bearer fixturetokenvalue123456", "Authorization: [REDACTED:TOKEN]", 1},
+		{"Cookie: session=fixturesession0000; theme=dark", "Cookie: [REDACTED:SECRET]", 1},
+		{"card 4111 1111 1111 1111 ssn 123-45-6789 order 17349412345671", "card [REDACTED:CARD]ssn [REDACTED:SSN] order 17349412345671", 2},
+		{"postgres://fixtureuser:fixturepass@example.invalid/db and mysql:fixtureuser:fixturepass@example.invalid", "postgres://[REDACTED:CREDENTIALS]@example.invalid/db and mysql:[REDACTED:CREDENTIALS]@example.invalid", 2},
+		{"jwt eyJmaXh0dXJlMDAwMDAw.eyJmaXh0dXJlMDAwMDAw.Zml4dHVyZXNpZ25hdHVyZQ end", "jwt [REDACTED:JWT] end", 1},
+		{"-----BEGIN PRIVATE KEY-----\nRlpaWkZJQ1RJT05BTA==\n-----END PRIVATE KEY-----", "[REDACTED:PRIVATE_KEY]", 1},
+		{"max_tokens=4096 password_updated_at=2026-12-31 secret_name=fixture", "max_tokens=4096 password_updated_at=2026-12-31 secret_name=fixture", 0},
+		{"phone: +86 138 1234 5678 mobile=4155550132 phone_code=415", "phone: [REDACTED:PHONE] mobile=[REDACTED:PHONE] phone_code=415", 2},
+		{`{"password":"fixture-json-secret","nested":{"api_key":"fixture-key-1"},"max_tokens":10}`, `{"max_tokens":10,"nested":{"api_key":"[REDACTED:SECRET]"},"password":"[REDACTED:SECRET]"}`, 2},
+		{"INFO failed {\"api_token\":\"fixture-token-1\"} retrying password=fixture-pass-2", "INFO failed {\"api_token\":\"[REDACTED:SECRET]\"} retrying password=[REDACTED:SECRET]", 2},
+		{"line one\n{\"secret\":\"fixture-ndjson-secret\"}\nline three email=a@b.invalid", "line one\n{\"secret\":\"[REDACTED:SECRET]\"}\nline three email=[REDACTED:EMAIL]", 2},
+		{`{"passwords": ["fixture-array-1", "fixture-array-2"`, `{"passwords": ["[REDACTED:SECRET]", "[REDACTED:SECRET]"`, 2},
+		{`{\"password\":\"fixture-escaped-secret\"}`, `{\"password\":\"[REDACTED:SECRET]\"}`, 1},
+		{"token=fixture-token-3 pass=fixture-pass-3 pwd: fixture-pwd-3 auth=fixture-auth-3", "token=[REDACTED:SECRET] pass=[REDACTED:SECRET] pwd: [REDACTED:SECRET] auth=[REDACTED:SECRET]", 4},
+		{"near miss sk-test-short ghp_short user@invalid a@b.c 123-45-678 4111 1111", "near miss sk-test-short ghp_short user@invalid a@b.c 123-45-678 4111 1111", 0},
+	}
+	for _, tc := range bytesCases {
+		out, n := g.RedactBytes([]byte(tc.in))
+		if string(out) != tc.want || n != tc.n {
+			t.Errorf("RedactBytes(%q) = (%q, %d), want (%q, %d)", tc.in, out, n, tc.want, tc.n)
+		}
+	}
+
+	blob := base64.StdEncoding.EncodeToString([]byte("password=fixture-blob-secret\nemail=blob.user@example.invalid\n"))
+	jsonCases := []struct {
+		in   string
+		want string
+		n    int
+	}{
+		{`{"user":{"name":"Fixture","email":"fixture.user@example.invalid","password":"fixture-pw","phone":"+1 415-555-0132"},"max_tokens":4096,"password_updated_at":"2026-12-31"}`,
+			`{"max_tokens":4096,"password_updated_at":"2026-12-31","user":{"email":"[REDACTED:EMAIL]","name":"Fixture","password":"[REDACTED:SECRET]","phone":"[REDACTED:PHONE]"}}`, 3},
+		{`{"card_number":4111111111111111,"amount":12345,"secret":123456,"phone":4155550132}`,
+			`{"amount":12345,"card_number":"[REDACTED:SECRET]","phone":"[REDACTED:PHONE]","secret":"[REDACTED:SECRET]"}`, 3},
+		{`{"type":"text","mimeType":"text/plain","blob":"` + blob + `"}`,
+			`{"blob":"cGFzc3dvcmQ9W1JFREFDVEVEOlNFQ1JFVF0KZW1haWw9W1JFREFDVEVEOkVNQUlMXQo=","mimeType":"text/plain","type":"text"}`, 2},
+		{`{"nested":"{\"api_key\":\"fixture-nested-key\"}","list":["fixture.user@example.invalid","clean"]}`,
+			`{"list":["[REDACTED:EMAIL]","clean"],"nested":"{\"api_key\":\"[REDACTED:SECRET]\"}"}`, 2},
+		{`[{"authorization":"Bearer fixturetoken123456"},{"cookie":"session=fixture0000"}]`,
+			`[{"authorization":"[REDACTED:SECRET]"},{"cookie":"[REDACTED:SECRET]"}]`, 2},
+	}
+	for _, tc := range jsonCases {
+		out, n, ok := g.RedactJSON([]byte(tc.in))
+		if !ok || string(out) != tc.want || n != tc.n {
+			t.Errorf("RedactJSON(%q) = (%q, %d, %v), want (%q, %d, true)", tc.in, out, n, ok, tc.want, tc.n)
+		}
+	}
+
+	schema := `{"type":"object","properties":{"api_key":{"type":"string","description":"key like sk-test-fixture00000000000001","default":"fixture-default-secret","example":{"password":"fixture-example-pw"}}},"required":["api_key"]}`
+	wantSchema := `{"properties":{"api_key":{"default":"fixture-default-secret","description":"key like [REDACTED:SECRET]","example":{"password":"[REDACTED:SECRET]"},"type":"string"}},"required":["api_key"],"type":"object"}`
+	if got := string(g.RedactSchema([]byte(schema))); got != wantSchema {
+		t.Errorf("RedactSchema = %q, want %q", got, wantSchema)
+	}
+
+	uriCases := []struct{ in, want string }{
+		{"https://fixtureuser:fixturepass@example.invalid/path?api_key=fixture-query-key&page=2#section",
+			"https://[REDACTED:CREDENTIALS]@example.invalid/path?api_key=[REDACTED:SECRET]&page=2#section"},
+		{"fixture://host/docs/fixture.user@example.invalid.md?phone=4155550132&ok=1",
+			"fixture://host/docs/%5BREDACTED:EMAIL%5D?phone=[REDACTED:PHONE]&ok=1"},
+		{"https://example.invalid/clean/path?page=2", "https://example.invalid/clean/path?page=2"},
+	}
+	for _, tc := range uriCases {
+		if got := g.SanitizeURI(tc.in); got != tc.want {
+			t.Errorf("SanitizeURI(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	customCases := []struct {
+		in   string
+		want string
+		n    int
+	}{
+		{"emp EMP-123456 and password=fixture-pw", "emp [REDACTED:EMP_ID] and password=[REDACTED:SECRET]", 2},
+		{"EMP-12345 near miss", "EMP-12345 near miss", 0},
+	}
+	for _, tc := range customCases {
+		out, n := gc.RedactBytes([]byte(tc.in))
+		if string(out) != tc.want || n != tc.n {
+			t.Errorf("custom RedactBytes(%q) = (%q, %d), want (%q, %d)", tc.in, out, n, tc.want, tc.n)
+		}
 	}
 }
