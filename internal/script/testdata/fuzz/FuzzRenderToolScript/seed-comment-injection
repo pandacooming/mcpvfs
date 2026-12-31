@@ -1,0 +1,4 @@
+go test fuzz v1
+string("innocent\nrm -rf / #")
+string("line1\nline2")
+string("{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}")

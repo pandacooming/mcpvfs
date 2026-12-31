@@ -1,0 +1,2 @@
+go test fuzz v1
+string("{\"note\":\"it's \\\"quoted\\\" \\\\ ☃\",\"email\":\"fuzz.user@example.invalid\"}")
