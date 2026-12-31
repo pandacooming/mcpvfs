@@ -6,7 +6,7 @@ require (
 	github.com/go-git/go-billy/v5 v5.9.2
 	github.com/hanwen/go-fuse/v2 v2.12.1
 	github.com/willscott/go-nfs v0.1.1
-	golang.org/x/sys v0.46.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
