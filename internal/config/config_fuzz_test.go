@@ -36,6 +36,12 @@ func FuzzLoadFromFile(f *testing.F) {
 		`{"mcpServers":{"long":{"command":"` + strings.Repeat("x", 4096) + `"}}}`,
 		"{\"mcpServers\":{\"ctrl\":{\"command\":\"a\\u0000b\"}}}",
 		`{"unknownTopLevel":true,"mcpServers":{"a":{"command":"node","unknownField":{"nested":[1,2,3]}}}}`,
+		// Expansion/type seeds use :-default and escape forms only, so
+		// they stay deterministic regardless of the host environment.
+		`{"mcpServers":{"docs":{"type":"http","url":"https://${MCPVFS_FUZZ_HOST:-example.invalid}/mcp","headers":{"Authorization":"Bearer $${TOKEN}"}}}}`,
+		`{"mcpServers":{"local":{"type":"stdio","command":"${MCPVFS_FUZZ_CMD:-node}","env":{"MODE":"${MCPVFS_FUZZ_MODE:-test}"}}}}`,
+		`{"mcpServers":{"esc":{"command":"node","args":["$${VAR}","$VAR","$$"]}}}`,
+		`{"mcpServers":{"sse":{"type":"sse","url":"https://example.invalid/mcp"}}}`,
 	}
 	for _, seed := range seeds {
 		f.Add(seed)
