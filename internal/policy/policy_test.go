@@ -25,12 +25,12 @@ func TestToolAllowedGlobMatching(t *testing.T) {
 		want   bool
 	}{
 		{"default", "list_orders", true},
-		{"default", "list_secret", false},     // denied beats allow
-		{"default", "delete_order", false},    // not in allow
-		{"default", "add_numbers", true},      // exact match
-		{"prod", "read_metrics", true},        // server-qualified allow
-		{"staging", "read_metrics", false},    // wrong server
-		{"prod", "read_admin", false},         // server-qualified deny
+		{"default", "list_secret", false},  // denied beats allow
+		{"default", "delete_order", false}, // not in allow
+		{"default", "add_numbers", true},   // exact match
+		{"prod", "read_metrics", true},     // server-qualified allow
+		{"staging", "read_metrics", false}, // wrong server
+		{"prod", "read_admin", false},      // server-qualified deny
 	}
 	for _, tc := range cases {
 		got := e.ToolAllowed(tc.server, tc.tool)

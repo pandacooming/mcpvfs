@@ -1283,19 +1283,21 @@ func (v *VFS) fileInfo(n *node, allowFetch bool) (os.FileInfo, error) {
 	}, nil
 }
 
-func (v *VFS) Join(elem ...string) string  { return path.Join(elem...) }
-func (v *VFS) Root() string                { return "/" }
+func (v *VFS) Join(elem ...string) string     { return path.Join(elem...) }
+func (v *VFS) Root() string                   { return "/" }
 func (v *VFS) Capabilities() billy.Capability { return billy.ReadCapability }
 
 // Read-only mutations return EROFS / permission denied.
-func (v *VFS) Create(string) (billy.File, error)             { return nil, errReadOnly }
-func (v *VFS) Rename(string, string) error                   { return errReadOnly }
-func (v *VFS) Remove(string) error                           { return errReadOnly }
-func (v *VFS) TempFile(string, string) (billy.File, error)   { return nil, errReadOnly }
-func (v *VFS) MkdirAll(string, os.FileMode) error            { return errReadOnly }
-func (v *VFS) Symlink(string, string) error                  { return errReadOnly }
-func (v *VFS) Readlink(string) (string, error)               { return "", errInvalid }
-func (v *VFS) Chroot(string) (billy.Filesystem, error)       { return nil, errors.New("chroot not supported") }
+func (v *VFS) Create(string) (billy.File, error)           { return nil, errReadOnly }
+func (v *VFS) Rename(string, string) error                 { return errReadOnly }
+func (v *VFS) Remove(string) error                         { return errReadOnly }
+func (v *VFS) TempFile(string, string) (billy.File, error) { return nil, errReadOnly }
+func (v *VFS) MkdirAll(string, os.FileMode) error          { return errReadOnly }
+func (v *VFS) Symlink(string, string) error                { return errReadOnly }
+func (v *VFS) Readlink(string) (string, error)             { return "", errInvalid }
+func (v *VFS) Chroot(string) (billy.Filesystem, error) {
+	return nil, errors.New("chroot not supported")
+}
 
 type fileInfo struct {
 	ino     uint64
@@ -1319,15 +1321,23 @@ type memFile struct {
 	mu     sync.Mutex
 }
 
-func (f *memFile) Name() string                               { return f.name }
-func (f *memFile) Write([]byte) (int, error)                  { return 0, errReadOnly }
-func (f *memFile) Truncate(int64) error                       { return errReadOnly }
-func (f *memFile) Lock() error                                { return nil }
-func (f *memFile) Unlock() error                              { return nil }
-func (f *memFile) Close() error                               { return nil }
-func (f *memFile) Read(p []byte) (int, error)                 { f.mu.Lock(); defer f.mu.Unlock(); return f.reader.Read(p) }
-func (f *memFile) ReadAt(p []byte, off int64) (int, error)    { return f.reader.ReadAt(p, off) }
-func (f *memFile) Seek(off int64, whence int) (int64, error)  { f.mu.Lock(); defer f.mu.Unlock(); return f.reader.Seek(off, whence) }
+func (f *memFile) Name() string              { return f.name }
+func (f *memFile) Write([]byte) (int, error) { return 0, errReadOnly }
+func (f *memFile) Truncate(int64) error      { return errReadOnly }
+func (f *memFile) Lock() error               { return nil }
+func (f *memFile) Unlock() error             { return nil }
+func (f *memFile) Close() error              { return nil }
+func (f *memFile) Read(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reader.Read(p)
+}
+func (f *memFile) ReadAt(p []byte, off int64) (int, error) { return f.reader.ReadAt(p, off) }
+func (f *memFile) Seek(off int64, whence int) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reader.Seek(off, whence)
+}
 
 var (
 	_ billy.Filesystem = (*VFS)(nil)

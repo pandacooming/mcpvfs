@@ -213,11 +213,11 @@ Placeholders are expanded from the environment `mcpvfs` itself is launched with,
 | `$${VAR}` | Escape: the literal text `${VAR}`, with no environment lookup. |
 | `$VAR` | Left as-is. Bare `$VAR` is **not** expanded, so passwords and arguments containing `$` are not mangled. |
 
-- **Where expansion applies:** `command`, each `args` element, `env` **values**, `url`, and `headers` **values** — including mixed forms like `Bearer ${TOKEN}` or `https://${HOST}/mcp`, and multiple placeholders per field. Server names, `env`/`headers` **keys**, `type`, and unknown fields are not expanded.
+- **Where expansion applies:** only the fields of the selected transport — `url` and `headers` **values** for Streamable HTTP, `command`, each `args` element, and `env` **values** for stdio — including mixed forms like `Bearer ${TOKEN}` or `https://${HOST}/mcp`, and multiple placeholders per field. Fields of the unselected transport are not expanded (for example `command`/`args`/`env` when `url` wins, or `headers` on a stdio server), so an unset variable or malformed placeholder there cannot fail the import. Server names, `env`/`headers` **keys**, `type`, and unknown fields are not expanded.
 - **Undefined variables fail loudly**, never silently as an empty string or a literal `${VAR}` that would fail auth later: `server "docs": headers.Authorization: environment variable "DOCS_API_TOKEN" is not set`. The message names only the server, field, and variable — never any value. With `--from auto|claude|cursor` the offending file is skipped with that warning; an explicit `--from path` fails immediately.
 - **Malformed placeholders are errors**, not silently kept: `${`, `${}`, `${1X}`, `${VAR:}`, and `${VAR-default}` (missing colon) all fail import. Variable names are `[A-Za-z_][A-Za-z0-9_]*`, and expanded values are inserted verbatim without being re-expanded.
 - **`disabled: true` servers are skipped entirely** — their placeholders are not expanded and their `type` is not validated, so a disabled entry with an unset variable cannot block the rest of the import.
-- After expansion, a non-empty `url` must start with `http://` or `https://`, and a `command` that expands to an empty string is an error naming the server and variable.
+- After expansion, a non-empty `url` must start with `http://` or `https://`, and a selected stdio `command` that expands to an empty string is an error naming the server and variable. Without a `type`, a `url` that expands to empty falls back to `command` when one is present; with no `command` to fall back to, it is an error naming the server and variable.
 
 ### The `type` field
 
