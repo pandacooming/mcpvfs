@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,8 +31,34 @@ import (
 	"github.com/pandacooming/mcpvfs/internal/vfs"
 )
 
-// Set at build time via -ldflags "-X main.version=..."
-var version = "0.1.0"
+// Set at build time via -ldflags "-X main.version=..." (goreleaser injects
+// the release version). The default stays "dev" so binaries built without
+// ldflags, e.g. via go install, fall back to the embedded module version
+// instead of reporting a stale hardcoded release.
+var version = "dev"
+
+// resolveVersion picks the version to report: a goreleaser-injected value
+// wins, then the main module version from the build info (present for
+// go install module@version builds), then "dev" for local builds. This
+// mirrors the clientInfo version logic in internal/mcpclient.
+func resolveVersion(injected, moduleVersion string) string {
+	if injected != "" && injected != "dev" {
+		return injected
+	}
+	if moduleVersion != "" && moduleVersion != "(devel)" {
+		return moduleVersion
+	}
+	return "dev"
+}
+
+// currentVersion reports the version of this binary.
+func currentVersion() string {
+	moduleVersion := ""
+	if info, ok := debug.ReadBuildInfo(); ok {
+		moduleVersion = info.Main.Version
+	}
+	return resolveVersion(version, moduleVersion)
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -51,7 +78,7 @@ func main() {
 	case "skill":
 		err = cmdSkill(os.Args[2:])
 	case "version", "--version", "-v":
-		fmt.Printf("mcpvfs %s\n", version)
+		fmt.Printf("mcpvfs %s\n", currentVersion())
 		return
 	case "help", "--help", "-h":
 		printUsage()

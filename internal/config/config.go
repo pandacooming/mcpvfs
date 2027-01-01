@@ -56,11 +56,15 @@ func DefaultConfigPaths(source string) ([]string, error) {
 // LoadFromFile loads ServerSpecs from a standard mcp.json file.
 //
 // For each enabled server, the optional type field is validated first, then
-// ${VAR} / ${VAR:-default} placeholders in command, args, env values, url,
-// and headers values are expanded from the host environment. Disabled
-// servers are skipped entirely: neither validated nor expanded. Expanded
-// values are never included in error messages, which name only the server,
-// the field, and the variable or type involved.
+// ${VAR} / ${VAR:-default} placeholders are expanded from the host
+// environment in the fields of the selected transport only: url and headers
+// values for HTTP, command, args, and env values for stdio. Fields of the
+// unselected transport (for example command when url wins, or headers on a
+// stdio server) are not expanded, so an undefined variable or malformed
+// placeholder there cannot fail the load. Disabled servers are skipped
+// entirely: neither validated nor expanded. Expanded values are never
+// included in error messages, which name only the server, the field, and
+// the variable or type involved.
 func LoadFromFile(path string) ([]mcpclient.ServerSpec, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -82,68 +86,128 @@ func LoadFromFile(path string) ([]mcpclient.ServerSpec, error) {
 		if s.Disabled {
 			continue
 		}
-		if _, err := validateType(name, s.Type, s.Command, s.URL); err != nil {
-			return nil, err
-		}
-
-		command, err := expandField(name, "command", s.Command, os.LookupEnv)
+		serverType, err := validateType(name, s.Type, s.Command, s.URL)
 		if err != nil {
 			return nil, err
 		}
-		var args []string
-		for i, arg := range s.Args {
-			expanded, err := expandField(name, fmt.Sprintf("args[%d]", i), arg, os.LookupEnv)
+
+		// Only the selected transport's fields are expanded. The closures
+		// below are invoked solely for the transport that is finally used,
+		// so placeholders in the other transport's fields are never looked
+		// up and cannot fail the load.
+		loadStdio := func() (mcpclient.ServerSpec, error) {
+			command, err := expandField(name, "command", s.Command, os.LookupEnv)
 			if err != nil {
-				return nil, err
+				return mcpclient.ServerSpec{}, err
 			}
-			args = append(args, expanded)
+			var args []string
+			for i, arg := range s.Args {
+				expanded, err := expandField(name, fmt.Sprintf("args[%d]", i), arg, os.LookupEnv)
+				if err != nil {
+					return mcpclient.ServerSpec{}, err
+				}
+				args = append(args, expanded)
+			}
+			env, err := expandMap(name, "env", s.Env, os.LookupEnv)
+			if err != nil {
+				return mcpclient.ServerSpec{}, err
+			}
+			if s.Command != "" && command == "" {
+				return mcpclient.ServerSpec{}, fmt.Errorf("server %q: command: expanded to an empty string (variable %q)", name, firstPlaceholderVariable(s.Command))
+			}
+			return mcpclient.ServerSpec{
+				Name:    name,
+				URI:     "stdio://",
+				Command: append([]string{command}, args...),
+				Env:     env,
+			}, nil
 		}
-		env, err := expandMap(name, "env", s.Env, os.LookupEnv)
-		if err != nil {
-			return nil, err
-		}
-		url, err := expandField(name, "url", s.URL, os.LookupEnv)
-		if err != nil {
-			return nil, err
-		}
-		headers, err := expandMap(name, "headers", s.Headers, os.LookupEnv)
-		if err != nil {
-			return nil, err
-		}
-
-		if s.Command != "" && command == "" {
-			return nil, fmt.Errorf("server %q: command: expanded to an empty string (variable %q)", name, firstPlaceholderVariable(s.Command))
-		}
-		if url != "" && !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
-			// Do not echo the URL: it may contain an expanded secret, and
-			// the downstream client error would quote it verbatim.
-			return nil, fmt.Errorf("server %q: url: must start with http:// or https://", name)
-		}
-
-		switch {
-		case url != "":
-			specs = append(specs, mcpclient.ServerSpec{
+		// loadHTTP expands headers and checks the scheme of an already
+		// expanded url. An empty url passes the scheme check here; the
+		// caller decides between the stdio fallback and the empty-url
+		// error, and does not call loadHTTP at all when falling back, so
+		// headers stay unexpanded in that case.
+		loadHTTP := func(url string) (mcpclient.ServerSpec, error) {
+			headers, err := expandMap(name, "headers", s.Headers, os.LookupEnv)
+			if err != nil {
+				return mcpclient.ServerSpec{}, err
+			}
+			if url != "" && !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+				// Do not echo the URL: it may contain an expanded secret, and
+				// the downstream client error would quote it verbatim.
+				return mcpclient.ServerSpec{}, fmt.Errorf("server %q: url: must start with http:// or https://", name)
+			}
+			return mcpclient.ServerSpec{
 				Name:    name,
 				URI:     url,
 				Headers: headers,
-			})
-		case command != "":
-			cmd := append([]string{command}, args...)
-			specs = append(specs, mcpclient.ServerSpec{
-				Name:    name,
-				URI:     "stdio://",
-				Command: cmd,
-				Env:     env,
-			})
+			}, nil
+		}
+
+		switch {
+		case serverType == "stdio":
+			spec, err := loadStdio()
+			if err != nil {
+				return nil, err
+			}
+			specs = append(specs, spec)
+		case serverType == "http" || serverType == "streamable-http":
+			url, err := expandField(name, "url", s.URL, os.LookupEnv)
+			if err != nil {
+				return nil, err
+			}
+			spec, err := loadHTTP(url)
+			if err != nil {
+				return nil, err
+			}
+			if url == "" {
+				// A url was configured but expanded to empty; fail loudly
+				// instead of silently dropping the server, mirroring the
+				// empty-command rule. Explicit http has no stdio fallback
+				// (validateType already required command to be empty).
+				return nil, fmt.Errorf("server %q: url: expanded to an empty string (variable %q)", name, firstPlaceholderVariable(s.URL))
+			}
+			specs = append(specs, spec)
 		case s.URL != "":
-			// A url was configured but expanded to empty and there is no
-			// command to fall back to; fail loudly instead of silently
-			// dropping the server, mirroring the empty-command rule.
-			return nil, fmt.Errorf("server %q: url: expanded to an empty string (variable %q)", name, firstPlaceholderVariable(s.URL))
+			// No type: url wins over command, but only once it expands to
+			// a non-empty value. Expand url first; headers are expanded
+			// only if HTTP is actually used.
+			url, err := expandField(name, "url", s.URL, os.LookupEnv)
+			if err != nil {
+				return nil, err
+			}
+			switch {
+			case url != "":
+				spec, err := loadHTTP(url)
+				if err != nil {
+					return nil, err
+				}
+				specs = append(specs, spec)
+			case s.Command != "":
+				// Historical fallback: an empty expanded url with a
+				// command present means stdio. Only now are the stdio
+				// fields expanded; headers are left untouched.
+				spec, err := loadStdio()
+				if err != nil {
+					return nil, err
+				}
+				specs = append(specs, spec)
+			default:
+				// A url was configured but expanded to empty and there is
+				// no command to fall back to; fail loudly instead of
+				// silently dropping the server.
+				return nil, fmt.Errorf("server %q: url: expanded to an empty string (variable %q)", name, firstPlaceholderVariable(s.URL))
+			}
+		case s.Command != "":
+			spec, err := loadStdio()
+			if err != nil {
+				return nil, err
+			}
+			specs = append(specs, spec)
 		default:
-			// No type, command, or url: keep the historical silent skip.
-			// Explicit stdio/http types with a missing field already
-			// failed in validateType above.
+			// No type, command, or url: keep the historical silent skip,
+			// without expanding anything. Explicit stdio/http types with
+			// a missing field already failed in validateType above.
 			continue
 		}
 	}

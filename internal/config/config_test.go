@@ -432,3 +432,190 @@ func TestTypeValidation(t *testing.T) {
 		t.Errorf("unknown type error should list allowed types, got %v", err)
 	}
 }
+
+// TestExpandOnlySelectedTransportFields checks that only the selected
+// transport's fields are expanded: placeholders in the unselected
+// transport (undefined or malformed) cannot fail the load, while
+// placeholders in the selected transport still fail loudly. It also
+// covers the empty-url stdio fallback, where headers must stay
+// unexpanded and the stdio fields are expanded instead.
+func TestExpandOnlySelectedTransportFields(t *testing.T) {
+	t.Setenv("MCPVFS_TEST_EMPTY", "")
+	t.Setenv("MCPVFS_TEST_CMD", "node")
+	t.Setenv("MCPVFS_TEST_TOKEN", "tok-abc")
+
+	t.Run("dual write command undefined url wins", func(t *testing.T) {
+		path := writeTestConfig(t, `{"mcpServers":{"srv":{
+			"command":"${MCPVFS_TEST_UNDEFINED_9F3K}",
+			"args":["${MCPVFS_TEST_UNDEFINED_9F3K}"],
+			"env":{"K":"${MCPVFS_TEST_UNDEFINED_9F3K}"},
+			"url":"https://example.invalid/mcp",
+			"headers":{"Authorization":"Bearer ${MCPVFS_TEST_TOKEN}"}
+		}}}`)
+		specs, err := LoadFromFile(path)
+		if err != nil {
+			t.Fatalf("LoadFromFile: %v", err)
+		}
+		if len(specs) != 1 || specs[0].URI != "https://example.invalid/mcp" {
+			t.Fatalf("expected HTTP spec, got %+v", specs)
+		}
+		if specs[0].Headers["Authorization"] != "Bearer tok-abc" {
+			t.Errorf("headers not expanded: %+v", specs[0].Headers)
+		}
+	})
+
+	t.Run("dual write malformed command url wins", func(t *testing.T) {
+		path := writeTestConfig(t, `{"mcpServers":{"srv":{
+			"command":"${",
+			"url":"https://example.invalid/mcp"
+		}}}`)
+		specs, err := LoadFromFile(path)
+		if err != nil {
+			t.Fatalf("LoadFromFile: %v", err)
+		}
+		if len(specs) != 1 || specs[0].URI != "https://example.invalid/mcp" {
+			t.Fatalf("expected HTTP spec, got %+v", specs)
+		}
+	})
+
+	t.Run("headers undefined command only stdio", func(t *testing.T) {
+		path := writeTestConfig(t, `{"mcpServers":{"srv":{
+			"command":"node",
+			"headers":{"Authorization":"${MCPVFS_TEST_UNDEFINED_9F3K}"}
+		}}}`)
+		specs, err := LoadFromFile(path)
+		if err != nil {
+			t.Fatalf("LoadFromFile: %v", err)
+		}
+		if len(specs) != 1 || specs[0].URI != "stdio://" || len(specs[0].Command) != 1 || specs[0].Command[0] != "node" {
+			t.Fatalf("expected stdio spec, got %+v", specs)
+		}
+	})
+
+	t.Run("headers malformed command only stdio", func(t *testing.T) {
+		path := writeTestConfig(t, `{"mcpServers":{"srv":{
+			"command":"node",
+			"headers":{"Authorization":"${}"}
+		}}}`)
+		specs, err := LoadFromFile(path)
+		if err != nil {
+			t.Fatalf("LoadFromFile: %v", err)
+		}
+		if len(specs) != 1 || specs[0].URI != "stdio://" {
+			t.Fatalf("expected stdio spec, got %+v", specs)
+		}
+	})
+
+	t.Run("explicit stdio headers undefined", func(t *testing.T) {
+		path := writeTestConfig(t, `{"mcpServers":{"srv":{
+			"type":"stdio",
+			"command":"node",
+			"headers":{"Authorization":"${MCPVFS_TEST_UNDEFINED_9F3K}"}
+		}}}`)
+		specs, err := LoadFromFile(path)
+		if err != nil {
+			t.Fatalf("LoadFromFile: %v", err)
+		}
+		if len(specs) != 1 || specs[0].URI != "stdio://" {
+			t.Fatalf("expected stdio spec, got %+v", specs)
+		}
+	})
+
+	t.Run("explicit http args and env undefined", func(t *testing.T) {
+		path := writeTestConfig(t, `{"mcpServers":{"srv":{
+			"type":"http",
+			"url":"https://example.invalid/mcp",
+			"args":["${MCPVFS_TEST_UNDEFINED_9F3K}"],
+			"env":{"K":"${MCPVFS_TEST_UNDEFINED_9F3K}"}
+		}}}`)
+		specs, err := LoadFromFile(path)
+		if err != nil {
+			t.Fatalf("LoadFromFile: %v", err)
+		}
+		if len(specs) != 1 || specs[0].URI != "https://example.invalid/mcp" {
+			t.Fatalf("expected HTTP spec, got %+v", specs)
+		}
+	})
+
+	t.Run("selected headers undefined still errors", func(t *testing.T) {
+		path := writeTestConfig(t, `{"mcpServers":{"srv":{
+			"command":"node",
+			"url":"https://example.invalid/mcp",
+			"headers":{"Authorization":"${MCPVFS_TEST_UNDEFINED_9F3K}"}
+		}}}`)
+		_, err := LoadFromFile(path)
+		if err == nil {
+			t.Fatal("expected undefined variable error")
+		}
+		for _, want := range []string{`server "srv"`, "headers.Authorization", `environment variable "MCPVFS_TEST_UNDEFINED_9F3K" is not set`} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err, want)
+			}
+		}
+	})
+
+	t.Run("selected env undefined still errors", func(t *testing.T) {
+		path := writeTestConfig(t, `{"mcpServers":{"srv":{
+			"command":"node",
+			"env":{"K":"${MCPVFS_TEST_UNDEFINED_9F3K}"},
+			"headers":{"Authorization":"${MCPVFS_TEST_UNDEFINED_9F3K}"}
+		}}}`)
+		_, err := LoadFromFile(path)
+		if err == nil {
+			t.Fatal("expected undefined variable error")
+		}
+		if !strings.Contains(err.Error(), "env.K") {
+			t.Errorf("error %q missing env.K", err)
+		}
+	})
+
+	t.Run("empty url falls back to stdio without expanding headers", func(t *testing.T) {
+		path := writeTestConfig(t, `{"mcpServers":{"srv":{
+			"url":"${MCPVFS_TEST_EMPTY}",
+			"headers":{"Authorization":"${MCPVFS_TEST_UNDEFINED_9F3K}"},
+			"command":"${MCPVFS_TEST_CMD}",
+			"args":["--token=${MCPVFS_TEST_TOKEN}"]
+		}}}`)
+		specs, err := LoadFromFile(path)
+		if err != nil {
+			t.Fatalf("LoadFromFile: %v", err)
+		}
+		if len(specs) != 1 || specs[0].URI != "stdio://" {
+			t.Fatalf("expected stdio fallback, got %+v", specs)
+		}
+		if got := strings.Join(specs[0].Command, " "); got != "node --token=tok-abc" {
+			t.Errorf("fallback command = %q, want expanded stdio fields", got)
+		}
+	})
+
+	t.Run("empty url without command errors naming variable", func(t *testing.T) {
+		path := writeTestConfig(t, `{"mcpServers":{"srv":{
+			"url":"${MCPVFS_TEST_EMPTY}",
+			"headers":{"Authorization":"${MCPVFS_TEST_UNDEFINED_9F3K}"}
+		}}}`)
+		_, err := LoadFromFile(path)
+		if err == nil {
+			t.Fatal("expected empty url error")
+		}
+		for _, want := range []string{`server "srv"`, "url", `"MCPVFS_TEST_EMPTY"`} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err, want)
+			}
+		}
+	})
+
+	t.Run("neither command nor url skipped without expansion", func(t *testing.T) {
+		path := writeTestConfig(t, `{"mcpServers":{"srv":{
+			"args":["${MCPVFS_TEST_UNDEFINED_9F3K}"],
+			"env":{"K":"${MCPVFS_TEST_UNDEFINED_9F3K}"},
+			"headers":{"Authorization":"${MCPVFS_TEST_UNDEFINED_9F3K}"}
+		}}}`)
+		specs, err := LoadFromFile(path)
+		if err != nil {
+			t.Fatalf("LoadFromFile: %v", err)
+		}
+		if len(specs) != 0 {
+			t.Fatalf("expected server to be skipped, got %+v", specs)
+		}
+	})
+}
